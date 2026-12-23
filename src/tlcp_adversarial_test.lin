@@ -1,0 +1,413 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import gm
+import std.testing
+
+@Test
+fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x61u8)
+	let nowSec: I64 = 1790000000
+	let limits = TlcpLimits.Default()
+	let emptyCas: List[List[U8]] = []
+
+	// 1. Swapped certificates ([encCert, signCert]) must fail with KeyUsageMismatch even with skipTrustVerify=true.
+	let swapped: List[List[U8]] = [pki.srvEncCertDer, pki.srvSignCertDer]
+	match VerifyDualCertChainAt(swapped, emptyCas, "", nowSec, true, limits) {
+		.Ok(_) => t.Assert(false, "swapped dual certs must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+
+	// 2. Two signing certs ([signCert, signCert]): second lacks keyEncipherment/dataEncipherment.
+	let twoSign: List[List[U8]] = [pki.srvSignCertDer, pki.srvSignCertDer]
+	match VerifyDualCertChainAt(twoSign, emptyCas, "", nowSec, true, limits) {
+		.Ok(_) => t.Assert(false, "encryption cert missing keyEncipherment must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+
+	// 3. Two encryption certs ([encCert, encCert]): first lacks digitalSignature.
+	let twoEnc: List[List[U8]] = [pki.srvEncCertDer, pki.srvEncCertDer]
+	match VerifyDualCertChainAt(twoEnc, emptyCas, "", nowSec, true, limits) {
+		.Ok(_) => t.Assert(false, "signing cert missing digitalSignature must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+
+	// 4. Certificate with NO KeyUsage extension at all must be rejected.
+	let noKuCert = IssueSm2Cert("noku.example.com", "Lin TLCP Test Root CA", 0x69u8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["noku.example.com"], false, 0)
+	match VerifyDualCertChainAt([noKuCert, pki.srvEncCertDer], emptyCas, "", nowSec, true, limits) {
+		.Ok(_) => t.Assert(false, "signing cert without KeyUsage must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+
+	// 5. Server handshake constructor rejects misconfigured swapped dual certs up front.
+	let badSrvCfg = TlcpServerConfig{
+		signCertDer: pki.srvEncCertDer
+		signKey: pki.srvEncKey
+		encCertDer: pki.srvSignCertDer
+		encKey: pki.srvSignKey
+	}
+	match TlcpServerHandshake.NewAt(badSrvCfg, nowSec) {
+		.Ok(_) => t.Assert(false, "server with swapped certs must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+
+	// 6. Encryption cert with ONLY dataEncipherment (no keyEncipherment) must be accepted.
+	let dataEncCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x6Au8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["tlcp.example.com"], false, asn1.KEY_USAGE_DATA_ENCIPHERMENT)
+	match VerifyDualCertChainAt([pki.srvSignCertDer, dataEncCert], [pki.caCertDer], "tlcp.example.com", nowSec, false, limits) {
+		.Ok(_) => {}
+		.Err(e) => panic ("dataEncipherment cert should pass: " + e.ToString())
+	}
+
+	// 7. Untrusted CA, empty CAs, expiry, not-yet-valid, hostname mismatch, and wildcard rules.
+	let rogueCaKey = MakeDeterministicSm2Key(0x81u8)
+	let emptySans: List[String] = []
+	let rogueCaCert = IssueSm2Cert("Rogue Test CA", "Rogue Test CA", 0x81u8, "240101000000Z", "350101000000Z", rogueCaKey.PublicKey(), rogueCaKey, emptySans, true, asn1.KEY_USAGE_KEY_CERT_SIGN)
+	let chain: List[List[U8]] = [pki.srvSignCertDer, pki.srvEncCertDer]
+
+	match VerifyDualCertChainAt(chain, [rogueCaCert], "tlcp.example.com", nowSec, false, limits) {
+		.Ok(_) => t.Assert(false, "untrusted CA must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	match VerifyDualCertChainAt(chain, emptyCas, "tlcp.example.com", nowSec, false, limits) {
+		.Ok(_) => t.Assert(false, "empty root CAs must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	match VerifyDualCertChainAt(chain, [pki.caCertDer], "tlcp.example.com", 2209000000, false, limits) {
+		.Ok(_) => t.Assert(false, "expired cert must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	match VerifyDualCertChainAt(chain, [pki.caCertDer], "tlcp.example.com", 1577836800, false, limits) {
+		.Ok(_) => t.Assert(false, "not-yet-valid cert must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	match VerifyDualCertChainAt(chain, [pki.caCertDer], "evil.example.com", nowSec, false, limits) {
+		.Ok(_) => t.Assert(false, "hostname mismatch must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+
+	let wcCert = IssueSm2Cert("*.example.com", "Lin TLCP Test Root CA", 0x7Au8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["*.example.com"], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let wcSum = match asn1.ParseX509Summary(wcCert.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	match VerifyHostnameMatch(wcSum, "api.example.com") {
+		.Ok(_) => {}
+		.Err(e) => panic ("wildcard single label should pass: " + e.ToString())
+	}
+	match VerifyHostnameMatch(wcSum, "deep.sub.example.com") {
+		.Ok(_) => t.Assert(false, "wildcard must not span multiple labels")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	let badWcCert = IssueSm2Cert("*.com", "Lin TLCP Test Root CA", 0x7Bu8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["*.com"], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let badWcSum = match asn1.ParseX509Summary(badWcCert.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	match VerifyHostnameMatch(badWcSum, "example.com") {
+		.Ok(_) => t.Assert(false, "over-broad TLD wildcard must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+}
+
+@Test
+fun TestTamperedHandshakeMessages(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x91u8)
+	let nowSec: I64 = 1790000000
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+	}
+
+	// 1. Tamper ServerKeyExchange signature byte during Sans-IO handshake.
+	var cli1 = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srv1 = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch1 = match cli1.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let srvFlight = match srv1.Feed(ch1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Locate the 3rd record (ServerKeyExchange) and flip a signature byte near its end.
+	var pos: I64 = 0
+	var recIdx: I64 = 0
+	for recIdx < 2 {
+		let rLen = ReadBeU16(srvFlight.AsSlice(), pos + 3) as I64
+		pos += 5 + rLen
+		recIdx += 1
+	}
+	let skeLen = ReadBeU16(srvFlight.AsSlice(), pos + 3) as I64
+	let tamperedSke = CopyRange(srvFlight, 0, srvFlight.Len())
+	let flipIdx = pos + 5 + skeLen - 2
+	tamperedSke.Set(flipIdx, tamperedSke[flipIdx] ^ 0x01u8)
+	match cli1.Feed(tamperedSke.AsSlice()) {
+		.Ok(_) => t.Assert(false, "tampered ServerKeyExchange must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+
+	// 2. Complete server flight once, then verify tampered Server Finished -> DecryptFailed on client,
+	//    and tampered Client Finished -> DecryptFailed on server.
+	var cli2 = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srv2 = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch2 = match cli2.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf2 = match srv2.Feed(ch2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cf2 = match cli2.Feed(sf2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sFin2 = match srv2.Feed(cf2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let tamperedSFin = CopyRange(sFin2, 0, sFin2.Len())
+	tamperedSFin.Set(tamperedSFin.Len() - 1, tamperedSFin[tamperedSFin.Len() - 1] ^ 0x40u8)
+	match cli2.Feed(tamperedSFin.AsSlice()) {
+		.Ok(_) => t.Assert(false, "tampered Server Finished must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+	}
+
+	// Tampered Client Finished on a fresh server instance (using insecureSkipVerify client to avoid double CA check).
+	let cliFast = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		suites: [.EccSm4GcmSm3]
+		insecureSkipVerify: true
+	}
+	var cli3 = match TlcpClientHandshake.NewAt(cliFast, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srv3 = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch3 = match cli3.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf3 = match srv3.Feed(ch3.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cf3 = match cli3.Feed(sf3.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let tamperedCf = CopyRange(cf3, 0, cf3.Len())
+	tamperedCf.Set(tamperedCf.Len() - 1, tamperedCf[tamperedCf.Len() - 1] ^ 0x80u8)
+	match srv3.Feed(tamperedCf.AsSlice()) {
+		.Ok(_) => t.Assert(false, "tampered Client Finished must be rejected")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+	}
+
+	// 3. PMS version rollback (0x0303 inside ClientKeyExchange) -> Downgrade.
+	let srvEncPriv = match gm.Sm2PrivateKey.FromBytes(pki.srvEncKey) {
+		.Ok(k) => k
+		.Err(e) => panic e
+	}
+	let badPms = ZeroBytes(48)
+	badPms.Set(0, 0x03u8)
+	badPms.Set(1, 0x03u8)
+	let ckeMsg = match BuildClientKeyExchange(srvEncPriv.PublicKey(), badPms.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	match DecryptClientKeyExchange(ckeMsg.AsSlice()[4..ckeMsg.Len()], srvEncPriv) {
+		.Ok(_) => t.Assert(false, "PMS version rollback must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Downgrade)
+	}
+
+	// 4. Malformed SM2Cipher DER: trailing byte and short C3 hash.
+	let goodCkeBody = ckeMsg.AsSlice()[6..ckeMsg.Len()]
+	let withTrail = CopyRange(SliceToList(goodCkeBody), 0, goodCkeBody.Len())
+	withTrail.Push(0x00u8)
+	match Sm2Asn1DerToRawC1C3C2(withTrail.AsSlice()) {
+		.Ok(_) => t.Assert(false, "SM2Cipher DER with trailing byte must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+
+	// 5. Queued wire bytes limit boundary on server handshake (reusing pki).
+	let tightLimits = TlcpLimits{ maxQueuedBytes: 64 }
+	let srvTightCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		limits: tightLimits
+	}
+	var srvTight = match TlcpServerHandshake.NewAt(srvTightCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let bigJunk = ZeroBytes(65)
+	match srvTight.Feed(bigJunk.AsSlice()) {
+		.Ok(_) => t.Assert(false, "exceeding maxQueuedBytes must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+}
+
+@Test
+fun TestTamperedRecordsAndCbcPaddingOracle(t: ^testing.Test) {
+	let key = ZeroBytes(16)
+	let macKey = ZeroBytes(32)
+	let iv4 = ZeroBytes(4)
+	key.Set(0, 0x42u8)
+	macKey.Set(0, 0x99u8)
+	let limits = TlcpLimits.Default()
+	let msg = gm.StringToBytes("confidential-tlcp-record-payload-0123456789")
+
+	// 1. SM4-GCM tamper tests (nonce, ciphertext, tag).
+	var gEnc = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let gRec = match gEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let flipPositions: List[I64] = [5, 13, gRec.Len() - 1]
+	var fi: I64 = 0
+	for fi < flipPositions.Len() {
+		let bad = CopyRange(gRec, 0, gRec.Len())
+		let p = flipPositions[fi]
+		bad.Set(p, bad[p] ^ 0x01u8)
+		var gDec = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match gDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bad.AsSlice()[5..bad.Len()]) {
+			.Ok(_) => t.Assert(false, "tampered GCM record must fail")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Equal(e.message, "tlcp: bad record mac")
+			}
+		}
+		fi += 1
+	}
+
+	// 2. SM4-CBC padding oracle resistance: padding byte, middle pad, MAC, and plaintext tampering
+	// MUST ALL yield identical DecryptFailed kind and uniform error message.
+	var cEnc = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let cRec = match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	// Flip: IV byte (plaintext), penultimate block byte (padding/MAC), final block last byte (pad_len).
+	let cbcFlips: List[I64] = [5, 22, cRec.Len() - 17, cRec.Len() - 18, cRec.Len() - 1]
+	var ci: I64 = 0
+	for ci < cbcFlips.Len() {
+		let bad = CopyRange(cRec, 0, cRec.Len())
+		let p = cbcFlips[ci]
+		bad.Set(p, bad[p] ^ 0xFFu8)
+		var cDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bad.AsSlice()[5..bad.Len()]) {
+			.Ok(_) => t.Assert(false, "tampered CBC record must fail")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Equal(e.message, "tlcp: bad record mac")
+			}
+		}
+		ci += 1
+	}
+}
+
+@Test
+fun TestVersionDowngradeAndRecordOverflowLimits(t: ^testing.Test) {
+	let limits = TlcpLimits.Default()
+
+	// 1. Downgrade versions 0x0300 (SSLv3), 0x0301 (TLS 1.0), 0x0303 (TLS 1.2), 0x0100.
+	let badVersions: List[U16] = [0x0300u16, 0x0301u16, 0x0303u16, 0x0100u16]
+	let rnd = ZeroBytes(32)
+	let emptySid: List[U8] = []
+	let goodCh = match BuildClientHello(rnd.AsSlice(), emptySid.AsSlice(), [.EccSm4GcmSm3], "tlcp.example.com") {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let goodSh = match BuildServerHello(rnd.AsSlice(), emptySid.AsSlice(), .EccSm4GcmSm3) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	var vi: I64 = 0
+	for vi < badVersions.Len() {
+		let v = badVersions[vi]
+		let hi = (v >> 8 & 0xFFu16) as U8
+		let lo = (v & 0xFFu16) as U8
+
+		// ClientHello downgrade
+		let badCh = CopyRange(goodCh, 4, goodCh.Len())
+		badCh.Set(0, hi)
+		badCh.Set(1, lo)
+		match ParseClientHello(badCh.AsSlice()) {
+			.Ok(_) => t.Assert(false, "ClientHello downgrade must be rejected")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Downgrade)
+		}
+
+		// ServerHello downgrade
+		let badSh = CopyRange(goodSh, 4, goodSh.Len())
+		badSh.Set(0, hi)
+		badSh.Set(1, lo)
+		match ParseServerHello(badSh.AsSlice()) {
+			.Ok(_) => t.Assert(false, "ServerHello downgrade must be rejected")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Downgrade)
+		}
+
+		// Record header downgrade
+		let badRec: List[U8] = [CONTENT_HANDSHAKE, hi, lo, 0x00u8, 0x01u8, 0x00u8]
+		match TryParseRecord(badRec.AsSlice(), 0, limits) {
+			.Ok(_) => t.Assert(false, "Record version downgrade must be rejected")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Downgrade)
+		}
+		vi += 1
+	}
+
+	// 2. Plaintext 16 KiB boundary: 16384 passes, 16385 fails with LimitExceeded.
+	let ok16k = ZeroBytes(16384)
+	match EncodePlaintextRecord(CONTENT_APPLICATION_DATA, ok16k.AsSlice()) {
+		.Ok(r) => t.Equal(r.Len(), 5 + 16384)
+		.Err(e) => panic e.ToString()
+	}
+	let bad16k = ZeroBytes(16385)
+	match EncodePlaintextRecord(CONTENT_APPLICATION_DATA, bad16k.AsSlice()) {
+		.Ok(_) => t.Assert(false, ">16 KiB plaintext record must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+
+	// 3. Ciphertext 18432 boundary: header declaring 18433 fails before reading full payload.
+	let overflowHdr: List[U8] = [CONTENT_APPLICATION_DATA, 0x01u8, 0x01u8, 0x48u8, 0x01u8]
+	match TryParseRecord(overflowHdr.AsSlice(), 0, limits) {
+		.Ok(_) => t.Assert(false, ">18432 record_overflow must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+}

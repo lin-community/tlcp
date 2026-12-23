@@ -1,0 +1,430 @@
+//! GM/T 0024-2014 TLCP 1.1 handshake message wire codecs and signature helpers.
+
+import gm
+
+/// Wraps a handshake message body with its 4-byte TLCP handshake header (`type || len_be24`).
+pub fun EncodeHandshakeMessage(msgType: U8, body: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(4 + body.Len())
+	out.Push(msgType)
+	PushBeU24(out, body.Len())
+	AppendSlice(out, body)
+	out
+}
+
+/// Parsed `ClientHello` fields.
+pub struct ParsedClientHello {
+	pub version: U16
+	pub random: List[U8]
+	pub sessionId: List[U8]
+	pub cipherSuites: List[U16]
+	pub serverName: String
+}
+
+/// Parsed `ServerHello` fields.
+pub struct ParsedServerHello {
+	pub version: U16
+	pub random: List[U8]
+	pub sessionId: List[U8]
+	pub suite: TlcpSuite
+}
+
+/// Builds a GM/T 0024-2014 `ClientHello` handshake message (with optional SNI extension).
+pub fun BuildClientHello(clientRandom: Slice[U8], sessionId: Slice[U8], suites: List[TlcpSuite], serverName: String) -> List[U8] ! TlcpError {
+	if clientRandom.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: client_random must be 32 bytes"))
+	}
+	if sessionId.Len() > 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: session_id exceeds 32 bytes"))
+	}
+	if suites.Len() == 0 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: at least one cipher suite is required"))
+	}
+	let body = List[U8].WithCapacity(64 + suites.Len() * 2 + serverName.Len())
+	PushBeU16(body, TLCP_VERSION)
+	AppendSlice(body, clientRandom)
+	body.Push(sessionId.Len() as U8)
+	AppendSlice(body, sessionId)
+	PushBeU16(body, (suites.Len() * 2) as U16)
+	var i: I64 = 0
+	for i < suites.Len() {
+		PushBeU16(body, suites[i].Code())
+		i += 1
+	}
+	// Compression methods: length 1, null (0x00).
+	body.Push(1u8)
+	body.Push(0u8)
+
+	// Optional RFC 6066 SNI extension (type 0x0000).
+	if serverName.Len() > 0 {
+		let nameBytes = serverName.Bytes()
+		let sniListLen = 3 + nameBytes.Len()
+		let extDataLen = 2 + sniListLen
+		let totalExtLen = 4 + extDataLen
+		PushBeU16(body, totalExtLen as U16)
+		PushBeU16(body, 0u16)
+		PushBeU16(body, extDataLen as U16)
+		PushBeU16(body, sniListLen as U16)
+		body.Push(0u8) // host_name
+		PushBeU16(body, nameBytes.Len() as U16)
+		AppendSlice(body, nameBytes)
+	}
+	.Ok(EncodeHandshakeMessage(HS_CLIENT_HELLO, body.AsSlice()))
+}
+
+/// Strictly parses a `ClientHello` message body, rejecting non-`0x0101` versions with `.Downgrade`.
+pub fun ParseClientHello(body: Slice[U8]) -> ParsedClientHello ! TlcpError {
+	if body.Len() < 38 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ClientHello too short"))
+	}
+	let version = ReadBeU16(body, 0)
+	if version != TLCP_VERSION {
+		return .Err(TlcpError.New(.Downgrade, "tlcp: ClientHello version downgrade/mismatch: 0x" + FormatHexU16(version)))
+	}
+	let random = SliceToList(body[2..34])
+	let sidLen = body[34] as I64
+	var pos: I64 = 35
+	if sidLen > 32 || pos + sidLen + 2 > body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: invalid ClientHello session_id"))
+	}
+	let sessionId = SliceToList(body[pos..pos + sidLen])
+	pos += sidLen
+
+	let csLen = ReadBeU16(body, pos) as I64
+	pos += 2
+	if csLen == 0 || csLen % 2 != 0 || pos + csLen + 1 > body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: invalid ClientHello cipher_suites"))
+	}
+	let suites = List[U16].WithCapacity(csLen / 2)
+	var ci: I64 = 0
+	for ci < csLen {
+		suites.Push(ReadBeU16(body, pos + ci))
+		ci += 2
+	}
+	pos += csLen
+
+	let compLen = body[pos] as I64
+	pos += 1
+	if compLen == 0 || pos + compLen > body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: invalid ClientHello compression_methods"))
+	}
+	var hasNullComp = false
+	var k: I64 = 0
+	for k < compLen {
+		if body[pos + k] == 0u8 {
+			hasNullComp = true
+		}
+		k += 1
+	}
+	if !hasNullComp {
+		return .Err(TlcpError.New(.Handshake, "tlcp: client does not support null compression"))
+	}
+	pos += compLen
+
+	var serverName = ""
+	if pos < body.Len() {
+		if pos + 2 > body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: truncated ClientHello extensions"))
+		}
+		let extTotal = ReadBeU16(body, pos) as I64
+		pos += 2
+		if pos + extTotal != body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: ClientHello extensions length mismatch"))
+		}
+		let extEnd = pos + extTotal
+		for pos < extEnd {
+			if pos + 4 > extEnd {
+				return .Err(TlcpError.New(.Protocol, "tlcp: truncated ClientHello extension header"))
+			}
+			let extType = ReadBeU16(body, pos)
+			let extLen = ReadBeU16(body, pos + 2) as I64
+			pos += 4
+			if pos + extLen > extEnd {
+				return .Err(TlcpError.New(.Protocol, "tlcp: truncated ClientHello extension data"))
+			}
+			if extType == 0u16 && extLen >= 5 {
+				let listLen = ReadBeU16(body, pos) as I64
+				if listLen + 2 == extLen && body[pos + 2] == 0u8 {
+					let nameLen = ReadBeU16(body, pos + 3) as I64
+					if 3 + nameLen <= listLen {
+						serverName = String.FromBytes(body[pos + 5..pos + 5 + nameLen])
+					}
+				}
+			}
+			pos += extLen
+		}
+	}
+
+	.Ok(ParsedClientHello{
+		version: version
+		random: random
+		sessionId: sessionId
+		cipherSuites: suites
+		serverName: serverName
+	})
+}
+
+/// Builds a GM/T 0024-2014 `ServerHello` handshake message.
+pub fun BuildServerHello(serverRandom: Slice[U8], sessionId: Slice[U8], suite: TlcpSuite) -> List[U8] ! TlcpError {
+	if serverRandom.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: server_random must be 32 bytes"))
+	}
+	if sessionId.Len() > 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: session_id exceeds 32 bytes"))
+	}
+	let body = List[U8].WithCapacity(38 + sessionId.Len())
+	PushBeU16(body, TLCP_VERSION)
+	AppendSlice(body, serverRandom)
+	body.Push(sessionId.Len() as U8)
+	AppendSlice(body, sessionId)
+	PushBeU16(body, suite.Code())
+	body.Push(0u8) // null compression
+	.Ok(EncodeHandshakeMessage(HS_SERVER_HELLO, body.AsSlice()))
+}
+
+/// Strictly parses a `ServerHello` body, rejecting non-`0x0101` versions with `.Downgrade`.
+pub fun ParseServerHello(body: Slice[U8]) -> ParsedServerHello ! TlcpError {
+	if body.Len() < 38 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ServerHello too short"))
+	}
+	let version = ReadBeU16(body, 0)
+	if version != TLCP_VERSION {
+		return .Err(TlcpError.New(.Downgrade, "tlcp: ServerHello version downgrade/mismatch: 0x" + FormatHexU16(version)))
+	}
+	let random = SliceToList(body[2..34])
+	let sidLen = body[34] as I64
+	var pos: I64 = 35
+	if sidLen > 32 || pos + sidLen + 3 > body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: invalid ServerHello session_id"))
+	}
+	let sessionId = SliceToList(body[pos..pos + sidLen])
+	pos += sidLen
+	let code = ReadBeU16(body, pos)
+	let suite = match TlcpSuite.FromCode(code) {
+		.Some(s) => s
+		.None => return .Err(TlcpError.New(.Handshake, "tlcp: unsupported ServerHello cipher suite 0x" + FormatHexU16(code)))
+	}
+	let comp = body[pos + 2]
+	if comp != 0u8 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: unsupported ServerHello compression method"))
+	}
+	.Ok(ParsedServerHello{
+		version: version
+		random: random
+		sessionId: sessionId
+		suite: suite
+	})
+}
+
+/// Builds a TLCP `Certificate` handshake message from a DER certificate list (`[signCert, encCert, ...]`).
+pub fun BuildCertificateMessage(certsDer: List[List[U8]]) -> List[U8] {
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < certsDer.Len() {
+		totalBytes += 3 + certsDer[i].Len()
+		i += 1
+	}
+	let body = List[U8].WithCapacity(3 + totalBytes)
+	PushBeU24(body, totalBytes)
+	i = 0
+	for i < certsDer.Len() {
+		PushBeU24(body, certsDer[i].Len())
+		AppendSlice(body, certsDer[i].AsSlice())
+		i += 1
+	}
+	EncodeHandshakeMessage(HS_CERTIFICATE, body.AsSlice())
+}
+
+/// Parses a TLCP `Certificate` handshake message body, enforcing `limits`.
+pub fun ParseCertificateMessage(body: Slice[U8], limits: TlcpLimits) -> List[List[U8]] ! TlcpError {
+	if body.Len() < 3 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: Certificate message too short"))
+	}
+	let totalLen = ReadBeU24(body, 0)
+	if 3 + totalLen != body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: Certificate list length mismatch"))
+	}
+	let certs: List[List[U8]] = []
+	var pos: I64 = 3
+	for pos < body.Len() {
+		if certs.Len() >= limits.maxCertChainLen {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: Certificate chain exceeds maxCertChainLen"))
+		}
+		if pos + 3 > body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: truncated certificate entry length"))
+		}
+		let cLen = ReadBeU24(body, pos)
+		pos += 3
+		if cLen == 0 {
+			return .Err(TlcpError.New(.BadCert, "tlcp: empty certificate entry"))
+		}
+		if cLen > limits.maxCertDerBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: certificate exceeds maxCertDerBytes"))
+		}
+		if pos + cLen > body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: truncated certificate DER payload"))
+		}
+		certs.Push(SliceToList(body[pos..pos + cLen]))
+		pos += cLen
+	}
+	.Ok(certs)
+}
+
+/// Builds the GM/T 0024-2014 §6.4.5.2 ECC `ServerKeyExchange` signed parameters:
+/// `client_random(32) || server_random(32) || uint24(len(serverEncCertDer)) || serverEncCertDer`.
+pub fun BuildServerKeyExchangeParams(clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(67 + serverEncCertDer.Len())
+	AppendSlice(out, clientRandom)
+	AppendSlice(out, serverRandom)
+	PushBeU24(out, serverEncCertDer.Len())
+	AppendSlice(out, serverEncCertDer)
+	out
+}
+
+/// Builds a signed GM/T 0024-2014 ECC `ServerKeyExchange` message using `signKey` and `gm.Sm2DefaultUserId()`.
+pub fun BuildServerKeyExchange(signKey: gm.Sm2PrivateKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> List[U8] ! TlcpError {
+	let params = BuildServerKeyExchangeParams(clientRandom, serverRandom, serverEncCertDer)
+	let sig = match gm.Sm2Sign(signKey, gm.Sm2DefaultUserId(), params) {
+		.Ok(s) => s
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: ServerKeyExchange sign failed: " + e))
+	}
+	let sigDer = sig.ToDerBytes()
+	let body = List[U8].WithCapacity(2 + sigDer.Len())
+	PushBeU16(body, sigDer.Len() as U16)
+	AppendSlice(body, sigDer.AsSlice())
+	.Ok(EncodeHandshakeMessage(HS_SERVER_KEY_EXCHANGE, body.AsSlice()))
+}
+
+/// Parses and verifies a GM/T 0024-2014 ECC `ServerKeyExchange` message using `serverSignPubKey`.
+pub fun VerifyServerKeyExchange(body: Slice[U8], serverSignPubKey: gm.Sm2PublicKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> Unit ! TlcpError {
+	if body.Len() < 2 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ServerKeyExchange too short"))
+	}
+	let sigLen = ReadBeU16(body, 0) as I64
+	if sigLen == 0 || 2 + sigLen != body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ServerKeyExchange signature length mismatch"))
+	}
+	let sigDer = SliceToList(body[2..2 + sigLen])
+	let sig = match gm.Sm2Signature.FromDerBytes(sigDer) {
+		.Ok(s) => s
+		.Err(_) => return .Err(TlcpError.New(.Handshake, "tlcp: invalid SM2 DER signature in ServerKeyExchange"))
+	}
+	let params = BuildServerKeyExchangeParams(clientRandom, serverRandom, serverEncCertDer)
+	if !gm.Sm2Verify(serverSignPubKey, gm.Sm2DefaultUserId(), params, sig) {
+		return .Err(TlcpError.New(.Handshake, "tlcp: ServerKeyExchange signature verification failed"))
+	}
+	.Ok(.())
+}
+
+/// Builds a `CertificateRequest` handshake message for optional mutual TLCP (mTLS).
+pub fun BuildCertificateRequest() -> List[U8] {
+	// certificate_types: [1, 64 (ecdsa/sm2_sign)], certificate_authorities: [0, 0]
+	let body: List[U8] = [1u8, 64u8, 0u8, 0u8]
+	EncodeHandshakeMessage(HS_CERTIFICATE_REQUEST, body.AsSlice())
+}
+
+/// Validates a `CertificateRequest` handshake message body.
+pub fun ParseCertificateRequest(body: Slice[U8]) -> Unit ! TlcpError {
+	if body.Len() < 4 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: CertificateRequest too short"))
+	}
+	let typesLen = body[0] as I64
+	if typesLen == 0 || 1 + typesLen + 2 > body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: malformed CertificateRequest types"))
+	}
+	let caLen = ReadBeU16(body, 1 + typesLen) as I64
+	if 1 + typesLen + 2 + caLen != body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: malformed CertificateRequest authorities"))
+	}
+	.Ok(.())
+}
+
+/// Builds an empty `ServerHelloDone` handshake message.
+pub fun BuildServerHelloDone() -> List[U8] {
+	let empty: List[U8] = []
+	EncodeHandshakeMessage(HS_SERVER_HELLO_DONE, empty.AsSlice())
+}
+
+/// Encrypts the 48-byte `preMasterSecret` under `serverEncPubKey`, converts to GM/T 0009 `SM2Cipher` DER,
+/// and encodes the `ClientKeyExchange` handshake message.
+pub fun BuildClientKeyExchange(serverEncPubKey: gm.Sm2PublicKey, preMasterSecret: Slice[U8]) -> List[U8] ! TlcpError {
+	if preMasterSecret.Len() != 48 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: pre_master_secret must be 48 bytes"))
+	}
+	let rawC1C3C2 = match gm.Sm2Encrypt(serverEncPubKey, SliceToList(preMasterSecret), .C1C3C2) {
+		.Ok(ct) => ct
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM2 encrypt PMS failed: " + e))
+	}
+	let cipherDer = try Sm2RawC1C3C2ToAsn1Der(rawC1C3C2.AsSlice())
+	let body = List[U8].WithCapacity(2 + cipherDer.Len())
+	PushBeU16(body, cipherDer.Len() as U16)
+	AppendSlice(body, cipherDer.AsSlice())
+	.Ok(EncodeHandshakeMessage(HS_CLIENT_KEY_EXCHANGE, body.AsSlice()))
+}
+
+/// Decodes `ClientKeyExchange`, converts GM/T 0009 `SM2Cipher` DER -> raw `C1C3C2`,
+/// decrypts with `serverEncPrivKey`, and verifies the 48-byte length and `0x0101` client_version.
+pub fun DecryptClientKeyExchange(body: Slice[U8], serverEncPrivKey: gm.Sm2PrivateKey) -> List[U8] ! TlcpError {
+	if body.Len() < 2 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ClientKeyExchange too short"))
+	}
+	let ctLen = ReadBeU16(body, 0) as I64
+	if ctLen == 0 || 2 + ctLen != body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: ClientKeyExchange ciphertext length mismatch"))
+	}
+	let rawC1C3C2 = try Sm2Asn1DerToRawC1C3C2(body[2..2 + ctLen])
+	let pms = match gm.Sm2Decrypt(serverEncPrivKey, rawC1C3C2, .C1C3C2) {
+		.Ok(pt) => pt
+		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: ClientKeyExchange SM2 decryption failed"))
+	}
+	if pms.Len() != 48 {
+		return .Err(TlcpError.New(.DecryptFailed, "tlcp: decrypted PreMasterSecret length is not 48"))
+	}
+	let pmsVersion = ReadBeU16(pms.AsSlice(), 0)
+	if pmsVersion != TLCP_VERSION {
+		return .Err(TlcpError.New(.Downgrade, "tlcp: PreMasterSecret version rollback detected"))
+	}
+	.Ok(pms)
+}
+
+/// Builds a client `CertificateVerify` handshake message signing `transcriptHash` with `clientSignKey`.
+pub fun BuildCertificateVerify(clientSignKey: gm.Sm2PrivateKey, transcriptHash: Slice[U8]) -> List[U8] ! TlcpError {
+	if transcriptHash.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: transcript hash must be 32 bytes"))
+	}
+	let sig = match gm.Sm2Sign(clientSignKey, gm.Sm2DefaultUserId(), SliceToList(transcriptHash)) {
+		.Ok(s) => s
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: CertificateVerify sign failed: " + e))
+	}
+	let sigDer = sig.ToDerBytes()
+	let body = List[U8].WithCapacity(2 + sigDer.Len())
+	PushBeU16(body, sigDer.Len() as U16)
+	AppendSlice(body, sigDer.AsSlice())
+	.Ok(EncodeHandshakeMessage(HS_CERTIFICATE_VERIFY, body.AsSlice()))
+}
+
+/// Verifies a client `CertificateVerify` message against `clientSignPubKey` and `transcriptHash`.
+pub fun VerifyCertificateVerify(body: Slice[U8], clientSignPubKey: gm.Sm2PublicKey, transcriptHash: Slice[U8]) -> Unit ! TlcpError {
+	if body.Len() < 2 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: CertificateVerify too short"))
+	}
+	let sigLen = ReadBeU16(body, 0) as I64
+	if sigLen == 0 || 2 + sigLen != body.Len() {
+		return .Err(TlcpError.New(.Protocol, "tlcp: CertificateVerify length mismatch"))
+	}
+	let sig = match gm.Sm2Signature.FromDerBytes(SliceToList(body[2..2 + sigLen])) {
+		.Ok(s) => s
+		.Err(_) => return .Err(TlcpError.New(.Handshake, "tlcp: invalid SM2 DER signature in CertificateVerify"))
+	}
+	if !gm.Sm2Verify(clientSignPubKey, gm.Sm2DefaultUserId(), SliceToList(transcriptHash), sig) {
+		return .Err(TlcpError.New(.Handshake, "tlcp: CertificateVerify signature verification failed"))
+	}
+	.Ok(.())
+}
+
+/// Builds a 12-byte `Finished` handshake message.
+pub fun BuildFinishedMessage(verifyData: Slice[U8]) -> List[U8] ! TlcpError {
+	if verifyData.Len() != 12 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: Finished verify_data must be 12 bytes"))
+	}
+	.Ok(EncodeHandshakeMessage(HS_FINISHED, verifyData))
+}

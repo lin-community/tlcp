@@ -1,0 +1,706 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import gm
+import std.net
+import std.testing
+import std.time
+
+// Placed FIRST per Spec 21 C19 to avoid --race heap-reuse false positives.
+@Test
+fun TestConcurrentLoopbackRace(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x21u8)
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var listener = match net.TcpListener.Listen(addr) {
+		.Ok(l) => l
+		.Err(e) => panic ("listen failed: " + e.ToString())
+	}
+	let boundPort = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => panic ("localAddr failed: " + e.ToString())
+	}
+
+	let workerCount: I64 = 4
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: false
+		readTimeoutMs: 30000
+		writeTimeoutMs: 30000
+	}
+
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (non-serializing token gate with cap == workerCount)
+	let gate = Channel[I64].New(workerCount)
+	var g: I64 = 0
+	for g < workerCount {
+		_ = gate <- g
+		g += 1
+	}
+
+	let srvDone = Channel[Bool].New(workerCount)
+	let acceptHandle = spawn {
+		var accepted: I64 = 0
+		for accepted < workerCount {
+			match listener.Accept() {
+				.Ok(tcp) => {
+					let cfgCopy = srvCfg
+					let doneCh = srvDone
+					_ = spawn {
+						var ok = false
+						match TlcpServer.Accept(tcp, cfgCopy) {
+							.Ok(s) => {
+								var st = s
+								match ReadExactTlcp(var st, 1024) {
+									.Ok(req) => match st.WriteAll(req.AsSlice()) {
+										.Ok(_) => {
+											ok = true
+										}
+										.Err(_) => {}
+									}
+									.Err(_) => {}
+								}
+								st.Close()
+							}
+							.Err(_) => {
+								var tcpMut = tcp
+								tcpMut.Close()
+							}
+						}
+						_ = doneCh <- ok
+					}
+					accepted += 1
+				}
+				.Err(_) => {
+					break
+				}
+			}
+		}
+		true
+	}
+
+	let cliDone = Channel[Bool].New(workerCount)
+	var wi: I64 = 0
+	for wi < workerCount {
+		let idx = wi
+		let useCbc = idx % 2 == 1
+		let cSuites: List[TlcpSuite] = if useCbc { [.EccSm4CbcSm3] } else { [.EccSm4GcmSm3] }
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: cSuites
+			insecureSkipVerify: false
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		}
+		let port = boundPort
+		let ch = cliDone
+		let tokGate = gate
+		_ = spawn {
+			let tok = <-tokGate ?? 0
+			var ok = false
+			match TlcpClient.Connect("127.0.0.1", port, cliCfg) {
+				.Ok(s) => {
+					var st = s
+					let payload = List[U8].WithCapacity(1024)
+					var bi: I64 = 0
+					for bi < 1024 {
+						payload.Push((bi * 13 + idx * 7 & 0xFF) as U8)
+						bi += 1
+					}
+					match st.WriteAll(payload.AsSlice()) {
+						.Ok(_) => match ReadExactTlcp(var st, 1024) {
+							.Ok(echoed) => {
+								let expectedSuite: TlcpSuite = if useCbc { .EccSm4CbcSm3 } else { .EccSm4GcmSm3 }
+								ok = gm.ConstantTimeEqual(payload, echoed) && st.Suite() == expectedSuite
+							}
+							.Err(_) => {}
+						}
+						.Err(_) => {}
+					}
+					st.Close()
+				}
+				.Err(_) => {}
+			}
+			_ = tokGate <- tok
+			_ = ch <- ok
+		}
+		wi += 1
+	}
+
+	var ci: I64 = 0
+	for ci < workerCount {
+		let cOk = <-cliDone ?? false
+		t.Assert(cOk, "concurrent TLCP client worker failed")
+		ci += 1
+	}
+	var si: I64 = 0
+	for si < workerCount {
+		let sOk = <-srvDone ?? false
+		t.Assert(sOk, "concurrent TLCP server worker failed")
+		si += 1
+	}
+	_ = acceptHandle.Join()
+	listener.Close()
+}
+
+@Test
+fun TestSm3PrfVectorsAndKeySchedule(t: ^testing.Test) {
+	let secret = gm.StringToBytes("0123456789abcdef0123456789abcdef")
+	let seed = gm.StringToBytes("client_random_and_server_random_")
+	let label = "master secret"
+
+	// Independent reference P_SM3 computation for 48 bytes (2 HMAC-SM3 blocks).
+	let fullSeed = List[U8].WithCapacity(label.Len() + seed.Len())
+	AppendSlice(fullSeed, label.Bytes())
+	AppendSlice(fullSeed, seed.AsSlice())
+	let a1 = gm.HmacSm3(secret, fullSeed)
+	let in1 = List[U8].WithCapacity(32 + fullSeed.Len())
+	AppendSlice(in1, a1.AsSlice())
+	AppendSlice(in1, fullSeed.AsSlice())
+	let p1 = gm.HmacSm3(secret, in1)
+	let a2 = gm.HmacSm3(secret, a1)
+	let in2 = List[U8].WithCapacity(32 + fullSeed.Len())
+	AppendSlice(in2, a2.AsSlice())
+	AppendSlice(in2, fullSeed.AsSlice())
+	let p2 = gm.HmacSm3(secret, in2)
+	let expected = List[U8].WithCapacity(48)
+	AppendSlice(expected, p1.AsSlice())
+	AppendSlice(expected, p2.AsSlice()[0..16])
+
+	let got = match Sm3Prf(secret.AsSlice(), label, seed.AsSlice(), 48) {
+		.Ok(v) => v
+		.Err(e) => panic ("Sm3Prf failed: " + e.ToString())
+	}
+	t.Equal(got.Len(), 48)
+	t.Assert(gm.ConstantTimeEqual(got, expected), "Sm3Prf must match P_SM3 reference")
+
+	let zeroOut = match Sm3Prf(secret.AsSlice(), label, seed.AsSlice(), 0) {
+		.Ok(v) => v
+		.Err(e) => panic ("Sm3Prf(0) failed: " + e.ToString())
+	}
+	t.Equal(zeroOut.Len(), 0)
+
+	match Sm3Prf(secret.AsSlice(), label, seed.AsSlice(), 4097) {
+		.Ok(_) => t.Assert(false, "expected LimitExceeded for >4096 PRF output")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+
+	let pms = ZeroBytes(48)
+	pms.Set(0, 0x01u8)
+	pms.Set(1, 0x01u8)
+	let cRand = ZeroBytes(32)
+	let sRand = ZeroBytes(32)
+	cRand.Set(0, 0xAAu8)
+	sRand.Set(0, 0xBBu8)
+	let ms = match DeriveMasterSecret(pms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(ms.Len(), 48)
+
+	let kmGcm = match DeriveKeyMaterial(.EccSm4GcmSm3, ms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(kmGcm.clientMacKey.Len(), 0)
+	t.Equal(kmGcm.clientWriteKey.Len(), 16)
+	t.Equal(kmGcm.serverWriteKey.Len(), 16)
+	t.Equal(kmGcm.clientWriteIv.Len(), 4)
+	t.Equal(kmGcm.serverWriteIv.Len(), 4)
+
+	let kmCbc = match DeriveKeyMaterial(.EccSm4CbcSm3, ms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(kmCbc.clientMacKey.Len(), 32)
+	t.Equal(kmCbc.serverMacKey.Len(), 32)
+	t.Equal(kmCbc.clientWriteKey.Len(), 16)
+	t.Equal(kmCbc.serverWriteKey.Len(), 16)
+	t.Equal(kmCbc.clientWriteIv.Len(), 16)
+	t.Equal(kmCbc.serverWriteIv.Len(), 16)
+
+	let hash = gm.Sm3Sum(pms)
+	let cFin = match ComputeVerifyData(ms.AsSlice(), true, hash.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sFin = match ComputeVerifyData(ms.AsSlice(), false, hash.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(cFin.Len(), 12)
+	t.Equal(sFin.Len(), 12)
+	t.Assert(!gm.ConstantTimeEqual(cFin, sFin), "client/server Finished verify_data must differ")
+}
+
+@Test
+fun TestSm2CipherDerRoundTrip(t: ^testing.Test) {
+	let encKey = MakeDeterministicSm2Key(0x33u8)
+	let pms = List[U8].WithCapacity(48)
+	pms.Push(0x01u8)
+	pms.Push(0x01u8)
+	var i: I64 = 2
+	for i < 48 {
+		pms.Push((i * 19 + 5 & 0xFF) as U8)
+		i += 1
+	}
+
+	let rawCt = match gm.Sm2Encrypt(encKey.PublicKey(), pms, .C1C3C2) {
+		.Ok(ct) => ct
+		.Err(e) => panic ("Sm2Encrypt: " + e)
+	}
+	let der = match Sm2RawC1C3C2ToAsn1Der(rawCt.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => panic ("ToAsn1Der: " + e.ToString())
+	}
+
+	// Verify strict GM/T 0009 ASN.1 structure: SEQUENCE { INT X, INT Y, OCTET(32) C3, OCTET(48) C2 }.
+	let doc = match asn1.ParseDer(der.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => panic ("ParseDer: " + e.ToString())
+	}
+	t.Assert(doc.IsSequence(doc.Root()), "SM2Cipher must be SEQUENCE")
+	let kids = doc.Children(doc.Root())
+	t.Equal(kids.Len(), 4)
+	let c3 = match doc.DecodeOctetString(kids[2]) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let c2 = match doc.DecodeOctetString(kids[3]) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(c3.Len(), 32)
+	t.Equal(c2.Len(), 48)
+
+	let roundTripRaw = match Sm2Asn1DerToRawC1C3C2(der.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic ("ToRawC1C3C2: " + e.ToString())
+	}
+	t.Assert(gm.ConstantTimeEqual(rawCt, roundTripRaw), "raw C1C3C2 round-trip must be byte-exact")
+
+	let decrypted = match gm.Sm2Decrypt(encKey, roundTripRaw, .C1C3C2) {
+		.Ok(pt) => pt
+		.Err(e) => panic ("Sm2Decrypt: " + e)
+	}
+	t.Assert(gm.ConstantTimeEqual(pms, decrypted), "decrypted PMS must match original")
+
+	// Edge coordinates: X with leading zeros (0x00, 0x00, 0x01...) and Y with MSB set (0x80...).
+	let synth = ZeroBytes(145)
+	synth.Set(0, 0x04u8)
+	synth.Set(3, 0x01u8)
+	synth.Set(32, 0x7Fu8)
+	synth.Set(33, 0x80u8)
+	synth.Set(64, 0xFFu8)
+	synth.Set(65, 0xAAu8)
+	synth.Set(97, 0x55u8)
+	let synthDer = match Sm2RawC1C3C2ToAsn1Der(synth.AsSlice()) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	let synthBack = match Sm2Asn1DerToRawC1C3C2(synthDer.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(gm.ConstantTimeEqual(synth, synthBack), "leading-zero X and high-bit Y must round-trip cleanly")
+}
+
+// Naive reference SM4-CBC decrypt/unpad/HMAC check for Differential Testing (Spec 21 anti-cheat #3).
+fun NaiveRefCbcDecrypt(encKey: List[U8], macKey: List[U8], seq: U64, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+	let sm4 = match gm.Sm4Cipher.New(encKey) {
+		.Ok(c) => c
+		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "ref"))
+	}
+	let plainLen = fragment.Len() - 16
+	let ct = SliceToList(fragment)
+	let dec = ZeroBytes(plainLen)
+	let tmp = ZeroBytes(16)
+	var off: I64 = 0
+	for off < plainLen {
+		_ = sm4.DecryptBlockInto(tmp, 0, ct, 16 + off)
+		var i: I64 = 0
+		for i < 16 {
+			dec.Set(off + i, tmp[i] ^ ct[off + i])
+			i += 1
+		}
+		off += 16
+	}
+	let padByte = dec[plainLen - 1] as I64
+	let totalPad = padByte + 1
+	if totalPad > plainLen - 32 {
+		return .Err(TlcpError.New(.DecryptFailed, "pad"))
+	}
+	var pi: I64 = 0
+	for pi < totalPad {
+		if dec[plainLen - 1 - pi] != padByte as U8 {
+			return .Err(TlcpError.New(.DecryptFailed, "pad"))
+		}
+		pi += 1
+	}
+	let ptLen = plainLen - 32 - totalPad
+	let macIn = List[U8].WithCapacity(13 + ptLen)
+	PushBeU64(macIn, seq)
+	macIn.Push(contentType)
+	macIn.Push(0x01u8)
+	macIn.Push(0x01u8)
+	PushBeU16(macIn, ptLen as U16)
+	AppendSlice(macIn, dec.AsSlice()[0..ptLen])
+	let expected = gm.HmacSm3(macKey, macIn)
+	let got = CopyRange(dec, ptLen, ptLen + 32)
+	if !gm.ConstantTimeEqual(expected, got) {
+		return .Err(TlcpError.New(.DecryptFailed, "mac"))
+	}
+	.Ok(CopyRange(dec, 0, ptLen))
+}
+
+@Test
+fun TestRecordSm4GcmAndCbcRoundTripAndDifferential(t: ^testing.Test) {
+	let key = ZeroBytes(16)
+	let macKey = ZeroBytes(32)
+	let iv4 = ZeroBytes(4)
+	var k: I64 = 0
+	for k < 16 {
+		key.Set(k, (k * 11 + 3 & 0xFF) as U8)
+		k += 1
+	}
+	k = 0
+	for k < 32 {
+		macKey.Set(k, (k * 17 + 9 & 0xFF) as U8)
+		k += 1
+	}
+	iv4.Set(0, 0x10u8)
+	iv4.Set(3, 0x40u8)
+
+	let limits = TlcpLimits.Default()
+	var gcmEnc = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var gcmDec = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var cbcEnc = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var cbcDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+
+	let lengths: List[I64] = [0, 1, 15, 16, 17, 31, 32, 47, 48, 255, 256, 1024, 16384]
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let pt = List[U8].WithCapacity(n)
+		var j: I64 = 0
+		for j < n {
+			pt.Push((j * 31 + li * 7 & 0xFF) as U8)
+			j += 1
+		}
+		// GCM round-trip
+		let gRec = match gcmEnc.EncryptRecord(CONTENT_APPLICATION_DATA, pt.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let gStep = match TryParseRecord(gRec.AsSlice(), 0, limits) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		t.Assert(gStep.hasRecord, "expected parsed GCM record")
+		let gOut = match gcmDec.DecryptRecord(gStep.record.contentType, gStep.record.version, gStep.record.fragment.AsSlice()) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		t.Assert(gm.ConstantTimeEqual(pt, gOut), "GCM decrypted bytes mismatch")
+
+		// CBC round-trip + differential vs naive reference
+		let seqBefore = cbcDec.SequenceNumber()
+		let cRec = match cbcEnc.EncryptRecord(CONTENT_APPLICATION_DATA, pt.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let cStep = match TryParseRecord(cRec.AsSlice(), 0, limits) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let cOut = match cbcDec.DecryptRecord(cStep.record.contentType, cStep.record.version, cStep.record.fragment.AsSlice()) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		let refOut = match NaiveRefCbcDecrypt(key, macKey, seqBefore, cStep.record.contentType, cStep.record.fragment.AsSlice()) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		t.Assert(gm.ConstantTimeEqual(pt, cOut), "CBC CT decrypted bytes mismatch")
+		t.Assert(gm.ConstantTimeEqual(cOut, refOut), "CBC CT vs naive ref mismatch")
+		li += 1
+	}
+
+	// 200 deterministic lengths differential check for CBC constant-time decryptor.
+	var d: I64 = 0
+	for d < 200 {
+		let sz = d * 29 % 300
+		let pt = List[U8].WithCapacity(sz)
+		var b: I64 = 0
+		for b < sz {
+			pt.Push((b * 7 + d & 0xFF) as U8)
+			b += 1
+		}
+		let seqNow = cbcDec.SequenceNumber()
+		let rec = match cbcEnc.EncryptRecord(CONTENT_APPLICATION_DATA, pt.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let frag = rec.AsSlice()[5..rec.Len()]
+		let ctOut = match cbcDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, frag) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		let refOut = match NaiveRefCbcDecrypt(key, macKey, seqNow, CONTENT_APPLICATION_DATA, frag) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		t.Assert(gm.ConstantTimeEqual(ctOut, refOut), "differential CBC mismatch at iter " + d.ToString())
+		d += 1
+	}
+}
+
+fun RunSansIoPair(cliCfg: TlcpClientConfig, srvCfg: TlcpServerConfig, serverName: String, nowSec: I64, chunkSize: I64) -> Bool ! TlcpError {
+	var cli = try TlcpClientHandshake.NewAt(cliCfg, serverName, nowSec)
+	var srv = try TlcpServerHandshake.NewAt(srvCfg, nowSec)
+	var toSrv = try cli.Start()
+	var toCli: List[U8] = []
+	var rounds: I64 = 0
+	for (!cli.IsComplete() || !srv.IsComplete()) && rounds < 20 {
+		if toSrv.Len() > 0 {
+			let nextToCli: List[U8] = []
+			var off: I64 = 0
+			for off < toSrv.Len() {
+				let end = if off + chunkSize < toSrv.Len() { off + chunkSize } else { toSrv.Len() }
+				let out = try srv.Feed(toSrv.AsSlice()[off..end])
+				AppendSlice(nextToCli, out.AsSlice())
+				off = end
+			}
+			toSrv = []
+			toCli = nextToCli
+		}
+		if toCli.Len() > 0 {
+			let nextToSrv: List[U8] = []
+			var off: I64 = 0
+			for off < toCli.Len() {
+				let end = if off + chunkSize < toCli.Len() { off + chunkSize } else { toCli.Len() }
+				let out = try cli.Feed(toCli.AsSlice()[off..end])
+				AppendSlice(nextToSrv, out.AsSlice())
+				off = end
+			}
+			toCli = []
+			toSrv = nextToSrv
+		}
+		rounds += 1
+	}
+	if !cli.IsComplete() || !srv.IsComplete() {
+		return .Err(TlcpError.New(.Handshake, "sans-io handshake did not complete"))
+	}
+	var cSess = try cli.TakeEstablished()
+	var sSess = try srv.TakeEstablished()
+	let msg = gm.StringToBytes("GM/T 0024-2014 Sans-IO TLCP 1.1 verified!")
+	let wire = try cSess.writeCipher.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice())
+	let dec = try sSess.readCipher.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, wire.AsSlice()[5..wire.Len()])
+	.Ok(gm.ConstantTimeEqual(msg, dec) && cSess.suite == sSess.suite)
+}
+
+@Test
+fun TestSansIoHandshakeBothSuitesAndMtls(t: ^testing.Test) {
+	let pki = BuildTestPki(0x41u8)
+	let nowSec: I64 = 1790000000
+
+	// 1. ECC_SM4_GCM_SM3 with 13-byte fragmented delivery.
+	let cliGcm = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	let srvGcm = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	}
+	let okGcm = match RunSansIoPair(cliGcm, srvGcm, "tlcp.example.com", nowSec, 13) {
+		.Ok(v) => v
+		.Err(e) => panic ("GCM sans-io: " + e.ToString())
+	}
+	t.Assert(okGcm, "GCM sans-io handshake failed")
+
+	// 2. ECC_SM4_CBC_SM3 with mTLS and 17-byte fragmented delivery.
+	let cliCbcMtls = TlcpClientConfig{
+		serverName: "127.0.0.1"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4CbcSm3]
+		clientSignCertDer: pki.cliSignCertDer
+		clientSignKey: pki.cliSignKey
+		clientEncCertDer: pki.cliEncCertDer
+		clientEncKey: pki.cliEncKey
+	}
+	let srvCbcMtls = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	let okCbc = match RunSansIoPair(cliCbcMtls, srvCbcMtls, "127.0.0.1", nowSec, 17) {
+		.Ok(v) => v
+		.Err(e) => panic ("CBC mTLS sans-io: " + e.ToString())
+	}
+	t.Assert(okCbc, "CBC mTLS sans-io handshake failed")
+}
+
+@Test
+fun TestLoopback256KiBFragmentationAndMtls(t: ^testing.Test) {
+	let pki = BuildTestPki(0x55u8)
+	let totalBytes: I64 = 262144
+	let payload = List[U8].WithCapacity(totalBytes)
+	var i: I64 = 0
+	for i < totalBytes {
+		payload.Push((i * 37 + (i >> 8) * 13 & 0xFF) as U8)
+		i += 1
+	}
+	let expectedDigest = gm.Sm3Sum(payload)
+
+	let suitesToTest: List[TlcpSuite] = [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	var si: I64 = 0
+	for si < suitesToTest.Len() {
+		let suite = suitesToTest[si]
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+		var listener = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => panic e.ToString()
+		}
+		let port = match listener.LocalAddr() {
+			.Ok(a) => a.port as I64
+			.Err(e) => panic e.ToString()
+		}
+
+		let wantMtls = si == 0
+		let srvCfg = TlcpServerConfig{
+			signCertDer: pki.srvSignCertDer
+			signKey: pki.srvSignKey
+			encCertDer: pki.srvEncCertDer
+			encKey: pki.srvEncKey
+			suites: [suite]
+			requireClientAuth: wantMtls
+			clientCas: [pki.caCertDer]
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		}
+
+		let srvResultCh = Channel[Bool].New(1)
+		let srvHandle = spawn {
+			var ok = false
+			match listener.Accept() {
+				.Ok(tcp) => match TlcpServer.Accept(tcp, srvCfg) {
+					.Ok(s) => {
+						var st = s
+						st.SetReadTimeout(time.Duration.FromMillis(30000))
+						st.SetWriteTimeout(time.Duration.FromMillis(30000))
+						match ReadExactTlcp(var st, totalBytes) {
+							.Ok(got) => {
+								let dig = gm.Sm3Sum(got)
+								if gm.ConstantTimeEqual(dig, expectedDigest) {
+									match st.WriteAll(dig.AsSlice()) {
+										.Ok(_) => {
+											// Verify clean EOF on client close_notify.
+											match st.Read(64) {
+												.Ok(eofChunk) => {
+													ok = eofChunk.Len() == 0 && st.IsMutualAuth() == wantMtls
+												}
+												.Err(_) => {}
+											}
+										}
+										.Err(_) => {}
+									}
+								}
+							}
+							.Err(_) => {}
+						}
+						st.Close()
+						st.Close()
+					}
+					.Err(_) => {
+						var tcpMut = tcp
+						tcpMut.Close()
+					}
+				}
+				.Err(_) => {}
+			}
+			_ = srvResultCh <- ok
+			true
+		}
+
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: [suite]
+			clientSignCertDer: pki.cliSignCertDer
+			clientSignKey: pki.cliSignKey
+			clientEncCertDer: pki.cliEncCertDer
+			clientEncKey: pki.cliEncKey
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		}
+		var stream = if si == 0 {
+			match TlcpClient.Connect("127.0.0.1", port, cliCfg) {
+				.Ok(s) => s
+				.Err(e) => panic ("connect failed: " + e.ToString())
+			}
+		} else {
+			let tcpConn = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+				.Ok(c) => c
+				.Err(e) => panic ("raw tcp connect failed: " + e.ToString())
+			}
+			match TlcpClient.Handshake(tcpConn, "tlcp.example.com", cliCfg) {
+				.Ok(s) => s
+				.Err(e) => panic ("handshake failed: " + e.ToString())
+			}
+		}
+		t.Equal(stream.Suite(), suite)
+		t.Equal(stream.IsMutualAuth(), wantMtls)
+		match stream.PeerSignCert() {
+			.Some(c) => t.Equal(c.subjectCn, "tlcp.example.com")
+			.None => t.Assert(false, "expected PeerSignCert")
+		}
+		match stream.PeerEncCert() {
+			.Some(c) => t.Equal(c.subjectCn, "tlcp.example.com")
+			.None => t.Assert(false, "expected PeerEncCert")
+		}
+		stream.SetReadTimeout(time.Duration.FromMillis(30000))
+		stream.SetWriteTimeout(time.Duration.FromMillis(30000))
+
+		match stream.WriteAll(payload.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => panic ("WriteAll 256KiB failed: " + e.ToString())
+		}
+		let ackDigest = match ReadExactTlcp(var stream, 32) {
+			.Ok(v) => v
+			.Err(e) => panic ("ReadExact digest failed: " + e.ToString())
+		}
+		t.Assert(gm.ConstantTimeEqual(ackDigest, expectedDigest), "256 KiB loopback server SM3 digest mismatch")
+		stream.Close()
+		stream.Close()
+
+		let srvOk = <-srvResultCh ?? false
+		t.Assert(srvOk, "server 256 KiB mTLS check failed")
+		_ = srvHandle.Join()
+		listener.Close()
+		si += 1
+	}
+}

@@ -1,0 +1,7 @@
+.lin/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+.DS_Store

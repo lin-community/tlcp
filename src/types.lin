@@ -1,0 +1,253 @@
+//! Protocol constants, cipher suites, limits, configuration types, and byte helpers.
+
+/// GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
+pub const TLCP_VERSION: U16 = 0x0101u16
+pub const TLCP_VERSION_MAJOR: U8 = 0x01u8
+pub const TLCP_VERSION_MINOR: U8 = 0x01u8
+
+/// GM/T 0024-2014 / GB/T 38636-2020 cipher suite codes.
+pub const SUITE_ECC_SM4_CBC_SM3: U16 = 0xE013u16
+pub const SUITE_ECC_SM4_GCM_SM3: U16 = 0xE053u16
+
+// Record layer content types.
+pub const CONTENT_CHANGE_CIPHER_SPEC: U8 = 20u8
+pub const CONTENT_ALERT: U8 = 21u8
+pub const CONTENT_HANDSHAKE: U8 = 22u8
+pub const CONTENT_APPLICATION_DATA: U8 = 23u8
+
+// Handshake message types (GM/T 0024-2014 §6.4).
+pub const HS_CLIENT_HELLO: U8 = 1u8
+pub const HS_SERVER_HELLO: U8 = 2u8
+pub const HS_CERTIFICATE: U8 = 11u8
+pub const HS_SERVER_KEY_EXCHANGE: U8 = 12u8
+pub const HS_CERTIFICATE_REQUEST: U8 = 13u8
+pub const HS_SERVER_HELLO_DONE: U8 = 14u8
+pub const HS_CERTIFICATE_VERIFY: U8 = 15u8
+pub const HS_CLIENT_KEY_EXCHANGE: U8 = 16u8
+pub const HS_FINISHED: U8 = 20u8
+
+// Alert levels and common alert descriptions.
+pub const ALERT_WARNING: U8 = 1u8
+pub const ALERT_FATAL: U8 = 2u8
+pub const ALERT_CLOSE_NOTIFY: U8 = 0u8
+pub const ALERT_UNEXPECTED_MESSAGE: U8 = 10u8
+pub const ALERT_BAD_RECORD_MAC: U8 = 20u8
+pub const ALERT_RECORD_OVERFLOW: U8 = 22u8
+pub const ALERT_HANDSHAKE_FAILURE: U8 = 40u8
+pub const ALERT_BAD_CERTIFICATE: U8 = 42u8
+pub const ALERT_CERTIFICATE_EXPIRED: U8 = 45u8
+pub const ALERT_UNKNOWN_CA: U8 = 48u8
+pub const ALERT_DECODE_ERROR: U8 = 50u8
+pub const ALERT_DECRYPT_ERROR: U8 = 51u8
+pub const ALERT_PROTOCOL_VERSION: U8 = 70u8
+
+/// Maximum plaintext record payload per GM/T 0024-2014 (`16 KiB`).
+pub const MAX_TLCP_PLAINTEXT_LEN: I64 = 16384
+
+/// Maximum ciphertext record payload (`16 KiB + 2 KiB` overhead).
+pub const MAX_TLCP_CIPHERTEXT_LEN: I64 = 18432
+
+/// Supported GM/T 0024-2014 TLCP 1.1 cipher suites.
+pub enum TlcpSuite {
+	/// `ECC_SM4_GCM_SM3` (`0xE053`)
+	EccSm4GcmSm3
+	/// `ECC_SM4_CBC_SM3` (`0xE013`)
+	EccSm4CbcSm3
+}
+
+def TlcpSuite {
+	/// Returns the 16-bit wire cipher suite identifier (`0xE053` or `0xE013`).
+	pub fun Code(self) -> U16 {
+		match self {
+			.EccSm4GcmSm3 => SUITE_ECC_SM4_GCM_SM3
+			.EccSm4CbcSm3 => SUITE_ECC_SM4_CBC_SM3
+		}
+	}
+
+	/// Maps a 16-bit wire cipher suite code to `TlcpSuite`, or `.None` if unsupported.
+	pub fun FromCode(code: U16) -> ?TlcpSuite {
+		if code == SUITE_ECC_SM4_GCM_SM3 { return .Some(.EccSm4GcmSm3) }
+		if code == SUITE_ECC_SM4_CBC_SM3 { return .Some(.EccSm4CbcSm3) }
+		.None
+	}
+
+	/// Returns the canonical GM/T 0024 suite name.
+	pub fun Name(self) -> String {
+		match self {
+			.EccSm4GcmSm3 => "ECC_SM4_GCM_SM3"
+			.EccSm4CbcSm3 => "ECC_SM4_CBC_SM3"
+		}
+	}
+}
+
+def TlcpSuite: Eq {
+	/// Returns true when both cipher suites are equal.
+	pub fun Eq(self, other: TlcpSuite) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+def TlcpSuite: ToString {
+	/// Formats the cipher suite name.
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Hard pre-allocation and protocol framing budgets for untrusted TLCP peers.
+pub struct TlcpLimits {
+	pub maxRecordPlaintextBytes: I64 = 16384
+	pub maxRecordCiphertextBytes: I64 = 18432
+	pub maxHandshakeMessageBytes: I64 = 131072
+	pub maxCertChainLen: I64 = 8
+	pub maxCertDerBytes: I64 = 65536
+	pub maxQueuedBytes: I64 = 262144
+}
+
+def TlcpLimits {
+	/// Returns default strict TLCP framing budgets.
+	pub fun Default() -> TlcpLimits {
+		TlcpLimits{}
+	}
+
+	/// Validates that all configured limits are positive and within protocol bounds.
+	pub fun Validate(self) -> Unit ! TlcpError {
+		if self.maxRecordPlaintextBytes <= 0 || self.maxRecordPlaintextBytes > MAX_TLCP_PLAINTEXT_LEN {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: invalid maxRecordPlaintextBytes"))
+		}
+		if self.maxRecordCiphertextBytes <= 0 || self.maxRecordCiphertextBytes > MAX_TLCP_CIPHERTEXT_LEN {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: invalid maxRecordCiphertextBytes"))
+		}
+		if self.maxHandshakeMessageBytes <= 0 || self.maxCertChainLen < 2 || self.maxCertDerBytes <= 0 || self.maxQueuedBytes <= 0 {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: invalid framing limit"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for a TLCP 1.1 client connection.
+pub struct TlcpClientConfig {
+	pub serverName: String = ""
+	pub rootCas: List[List[U8]] = []
+	pub suites: List[TlcpSuite] = [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	pub clientSignCertDer: List[U8] = []
+	pub clientSignKey: List[U8] = []
+	pub clientEncCertDer: List[U8] = []
+	pub clientEncKey: List[U8] = []
+	pub insecureSkipVerify: Bool = false
+	pub readTimeoutMs: I64 = 10000
+	pub writeTimeoutMs: I64 = 10000
+	pub limits: TlcpLimits = TlcpLimits{}
+}
+
+def TlcpClientConfig {
+	/// Returns a default TLCP client configuration.
+	pub fun Default() -> TlcpClientConfig {
+		TlcpClientConfig{}
+	}
+}
+
+/// Configuration for a TLCP 1.1 server listener/acceptor.
+pub struct TlcpServerConfig {
+	pub signCertDer: List[U8] = []
+	pub signKey: List[U8] = []
+	pub encCertDer: List[U8] = []
+	pub encKey: List[U8] = []
+	pub extraCertsDer: List[List[U8]] = []
+	pub suites: List[TlcpSuite] = [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	pub requireClientAuth: Bool = false
+	pub clientCas: List[List[U8]] = []
+	pub readTimeoutMs: I64 = 10000
+	pub writeTimeoutMs: I64 = 10000
+	pub limits: TlcpLimits = TlcpLimits{}
+}
+
+def TlcpServerConfig {
+	/// Returns a default TLCP server configuration.
+	pub fun Default() -> TlcpServerConfig {
+		TlcpServerConfig{}
+	}
+}
+
+// ===== Internal Byte Helpers =====
+
+fun AppendSlice(dst: List[U8], src: Slice[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun SliceToList(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	AppendSlice(out, src)
+	out
+}
+
+fun CopyRange(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let len = end - start
+	let out = List[U8].WithCapacity(len)
+	var i = start
+	for i < end {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun ReadBeU16(buf: Slice[U8], off: I64) -> U16 {
+	buf[off] as U16 << 8 | buf[off + 1] as U16
+}
+
+fun ReadBeU24(buf: Slice[U8], off: I64) -> I64 {
+	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+}
+
+fun PushBeU16(dst: List[U8], v: U16) {
+	dst.Push((v >> 8 & 0xFFu16) as U8)
+	dst.Push((v & 0xFFu16) as U8)
+}
+
+fun PushBeU24(dst: List[U8], v: I64) {
+	dst.Push((v >> 16 & 0xFF) as U8)
+	dst.Push((v >> 8 & 0xFF) as U8)
+	dst.Push((v & 0xFF) as U8)
+}
+
+fun PushBeU64(dst: List[U8], v: U64) {
+	dst.Push((v >> 56 & 0xFFu64) as U8)
+	dst.Push((v >> 48 & 0xFFu64) as U8)
+	dst.Push((v >> 40 & 0xFFu64) as U8)
+	dst.Push((v >> 32 & 0xFFu64) as U8)
+	dst.Push((v >> 24 & 0xFFu64) as U8)
+	dst.Push((v >> 16 & 0xFFu64) as U8)
+	dst.Push((v >> 8 & 0xFFu64) as U8)
+	dst.Push((v & 0xFFu64) as U8)
+}
+
+fun ZeroBytes(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun AlertDescriptionName(code: U8) -> String {
+	if code == ALERT_CLOSE_NOTIFY { return "close_notify" }
+	if code == ALERT_UNEXPECTED_MESSAGE { return "unexpected_message" }
+	if code == ALERT_BAD_RECORD_MAC { return "bad_record_mac" }
+	if code == ALERT_RECORD_OVERFLOW { return "record_overflow" }
+	if code == ALERT_HANDSHAKE_FAILURE { return "handshake_failure" }
+	if code == ALERT_BAD_CERTIFICATE { return "bad_certificate" }
+	if code == ALERT_CERTIFICATE_EXPIRED { return "certificate_expired" }
+	if code == ALERT_UNKNOWN_CA { return "unknown_ca" }
+	if code == ALERT_DECODE_ERROR { return "decode_error" }
+	if code == ALERT_DECRYPT_ERROR { return "decrypt_error" }
+	if code == ALERT_PROTOCOL_VERSION { return "protocol_version" }
+	"alert(" + (code as I64).ToString() + ")"
+}

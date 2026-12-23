@@ -1,0 +1,12 @@
+[package]
+name = "tlcp"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin GM/T 0024-2014 TLCP 1.1 dual-certificate (signing + encryption) transport layer supporting ECC_SM4_GCM_SM3 (0xE053), ECC_SM4_CBC_SM3 (0xE013), optional mTLS, and GM/T 0009 SM2Cipher DER wire interop."
+description_zh = "纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书（签名证+加密证）传输层协议库，支持 ECC_SM4_GCM_SM3 (0xE053)、ECC_SM4_CBC_SM3 (0xE013)、可选双向 mTLS 与 GM/T 0009 SM2Cipher ASN.1 DER 线格式互通。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/gm" = ">=0.1.7"
+"lin-community/asn1" = ">=0.1.0"

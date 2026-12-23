@@ -1,0 +1,386 @@
+//! Target-gated (`BuildTarget.HAS_NET`) GM/T 0024-2014 TLCP 1.1 transport layer:
+//! `TlcpClient`, `TlcpServer`, and `TlcpStream` over `std.net.TcpStream`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import asn1
+import std.io
+import std.net
+import std.time
+
+fun ClassifyNetError(op: String, errMsg: String) -> TlcpError {
+	if errMsg.Contains("TimedOut") || errMsg.Contains("timed out") || errMsg.Contains("timeout") || errMsg.Contains("WouldBlock") {
+		return TlcpError.New(.Timeout, "tlcp: " + op + " timed out: " + errMsg)
+	}
+	TlcpError.New(.Io, "tlcp: " + op + " failed: " + errMsg)
+}
+
+fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! TlcpError {
+	if data.Len() == 0 { return .Ok(.()) }
+	var conn = tcp
+	match io.WriteAll[net.TcpStream](var conn, data.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(ClassifyNetError("tcp write", e.ToString()))
+	}
+}
+
+fun NormalizeTimeoutNanos(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns > 0 {
+		ns
+	} else {
+		0
+	}
+}
+
+fun TimeoutMsToNanos(ms: I64) -> I64 {
+	if ms <= 0 { return 0 }
+	NormalizeTimeoutNanos(time.Duration.FromMillis(ms))
+}
+
+/// An established GM/T 0024-2014 TLCP 1.1 encrypted connection over `std.net.TcpStream`.
+pub struct TlcpStream {
+	tcp: net.TcpStream
+	suite: TlcpSuite
+	limits: TlcpLimits
+	peerSignCert: ?asn1.X509Summary
+	peerEncCert: ?asn1.X509Summary
+	mutualAuth: Bool
+	readCipher: TlcpRecordCipher
+	writeCipherBox: List[TlcpRecordCipher]
+	wireBuf: List[U8]
+	wireOff: I64
+	appBuf: List[U8]
+	appOff: I64
+	eof: Bool
+	closedBox: List[Bool]
+	readTimeoutNsBox: List[I64]
+	writeTimeoutNsBox: List[I64]
+}
+
+def TlcpStream {
+	fun FromSession(tcp: net.TcpStream, sess: TlcpSessionState, limits: TlcpLimits, readTimeoutMs: I64, writeTimeoutMs: I64) -> TlcpStream {
+		let appBuf: List[U8] = []
+		TlcpStream{
+			tcp: tcp
+			suite: sess.suite
+			limits: limits
+			peerSignCert: sess.peerSignCert
+			peerEncCert: sess.peerEncCert
+			mutualAuth: sess.mutualAuth
+			readCipher: sess.readCipher
+			writeCipherBox: [sess.writeCipher]
+			wireBuf: sess.leftoverWire
+			wireOff: 0
+			appBuf: appBuf
+			appOff: 0
+			eof: false
+			closedBox: [false]
+			readTimeoutNsBox: [TimeoutMsToNanos(readTimeoutMs)]
+			writeTimeoutNsBox: [TimeoutMsToNanos(writeTimeoutMs)]
+		}
+	}
+
+	/// Returns the negotiated TLCP 1.1 cipher suite (`EccSm4GcmSm3` or `EccSm4CbcSm3`).
+	pub fun Suite(self) -> TlcpSuite {
+		self.suite
+	}
+
+	/// Returns the peer's signing X.509 certificate summary, if authenticated.
+	pub fun PeerSignCert(self) -> ?asn1.X509Summary {
+		self.peerSignCert
+	}
+
+	/// Returns the peer's encryption X.509 certificate summary, if authenticated.
+	pub fun PeerEncCert(self) -> ?asn1.X509Summary {
+		self.peerEncCert
+	}
+
+	/// Returns true if mutual dual-certificate authentication (mTLS) was completed.
+	pub fun IsMutualAuth(self) -> Bool {
+		self.mutualAuth
+	}
+
+	/// Sets the receive timeout for subsequent reads (`Duration.Zero()` or negative disables it).
+	pub fun SetReadTimeout(var self, timeout: time.Duration) {
+		let ns = NormalizeTimeoutNanos(timeout)
+		self.readTimeoutNsBox.Set(0, ns)
+		if !self.closedBox[0] {
+			var conn = self.tcp
+			conn.SetReadTimeout(time.Duration.FromNanos(ns))
+		}
+	}
+
+	/// Sets the send timeout for subsequent writes (`Duration.Zero()` or negative disables it).
+	pub fun SetWriteTimeout(var self, timeout: time.Duration) {
+		let ns = NormalizeTimeoutNanos(timeout)
+		self.writeTimeoutNsBox.Set(0, ns)
+		if !self.closedBox[0] {
+			var conn = self.tcp
+			conn.SetWriteTimeout(time.Duration.FromNanos(ns))
+		}
+	}
+
+	fun CompactWire(var self) {
+		if self.wireOff == 0 { return }
+		if self.wireOff >= self.wireBuf.Len() {
+			self.wireBuf.Clear()
+			self.wireOff = 0
+			return
+		}
+		if self.wireOff >= 4096 {
+			let rem = CopyRange(self.wireBuf, self.wireOff, self.wireBuf.Len())
+			self.wireBuf.Clear()
+			AppendSlice(self.wireBuf, rem.AsSlice())
+			self.wireOff = 0
+		}
+	}
+
+	fun ReadNextRecord(var self) -> RawRecord ! TlcpError {
+		for true {
+			let step = try TryParseRecord(self.wireBuf.AsSlice(), self.wireOff, self.limits)
+			if step.hasRecord {
+				self.wireOff += step.consumed
+				self.CompactWire()
+				return .Ok(step.record)
+			}
+			self.CompactWire()
+			if self.wireBuf.Len() >= self.limits.maxQueuedBytes {
+				return .Err(TlcpError.New(.LimitExceeded, "tlcp: incoming record buffer exceeded maxQueuedBytes"))
+			}
+			var conn = self.tcp
+			let got = match conn.Read(self.wireBuf, 16384) {
+				.Ok(n) => n
+				.Err(e) => return .Err(ClassifyNetError("tcp read", e.ToString()))
+			}
+			if got == 0 {
+				return .Err(TlcpError.New(.Io, "tlcp: unexpected EOF on TCP stream"))
+			}
+		}
+		.Err(TlcpError.New(.Protocol, "tlcp: unreachable record loop exit"))
+	}
+
+	/// Reads up to `maxBytes` of decrypted application data (returns empty list on clean `close_notify` EOF).
+	pub fun Read(var self, maxBytes: I64) -> List[U8] ! TlcpError {
+		if maxBytes <= 0 {
+			let empty: List[U8] = []
+			return .Ok(empty)
+		}
+		if self.closedBox[0] {
+			return .Err(TlcpError.New(.Io, "tlcp: stream is closed"))
+		}
+		for self.appOff >= self.appBuf.Len() {
+			if self.eof {
+				let empty: List[U8] = []
+				return .Ok(empty)
+			}
+			let rec = try self.ReadNextRecord()
+			let pt = try self.readCipher.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice())
+			if rec.contentType == CONTENT_APPLICATION_DATA {
+				if pt.Len() > 0 {
+					self.appBuf = pt
+					self.appOff = 0
+				}
+			} else if rec.contentType == CONTENT_ALERT {
+				if pt.Len() >= 2 && pt[1] == ALERT_CLOSE_NOTIFY {
+					self.eof = true
+					let empty: List[U8] = []
+					return .Ok(empty)
+				}
+				if pt.Len() >= 2 {
+					return .Err(TlcpError.New(.Protocol, "tlcp: peer alert: " + AlertDescriptionName(pt[1])))
+				}
+				return .Err(TlcpError.New(.Protocol, "tlcp: peer sent malformed alert"))
+			} else {
+				return .Err(TlcpError.New(.Protocol, "tlcp: unexpected post-handshake record content type"))
+			}
+		}
+
+		let avail = self.appBuf.Len() - self.appOff
+		let take = if maxBytes < avail { maxBytes } else { avail }
+		if self.appOff == 0 && take == self.appBuf.Len() {
+			let owned = self.appBuf
+			let empty: List[U8] = []
+			self.appBuf = empty
+			self.appOff = 0
+			return .Ok(owned)
+		}
+		let out = CopyRange(self.appBuf, self.appOff, self.appOff + take)
+		self.appOff += take
+		if self.appOff >= self.appBuf.Len() {
+			let empty: List[U8] = []
+			self.appBuf = empty
+			self.appOff = 0
+		}
+		.Ok(out)
+	}
+
+	/// Encrypts and writes all bytes of `data`, fragmenting payloads larger than `maxRecordPlaintextBytes` (`16 KiB`).
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! TlcpError {
+		if self.closedBox[0] {
+			return .Err(TlcpError.New(.Io, "tlcp: stream is closed"))
+		}
+		var wc = self.writeCipherBox[0]
+		var off: I64 = 0
+		let chunkMax = self.limits.maxRecordPlaintextBytes
+		for off < data.Len() {
+			let remain = data.Len() - off
+			let take = if remain < chunkMax { remain } else { chunkMax }
+			let rec = try wc.EncryptRecord(CONTENT_APPLICATION_DATA, data[off..off + take])
+			try SendAllTcp(self.tcp, rec)
+			off += take
+		}
+		self.writeCipherBox.Set(0, wc)
+		.Ok(.())
+	}
+
+	/// Encrypts and writes all UTF-8 bytes of `s`.
+	pub fun WriteString(var self, s: String) -> Unit ! TlcpError {
+		self.WriteAll(s.Bytes())
+	}
+
+	/// Sends an encrypted TLCP `close_notify` alert and closes the underlying TCP stream (idempotent).
+	pub fun Close(var self) {
+		if self.closedBox[0] { return }
+		self.closedBox.Set(0, true)
+		var wc = self.writeCipherBox[0]
+		let alertPayload: List[U8] = [ALERT_WARNING, ALERT_CLOSE_NOTIFY]
+		if let .Ok(rec) = wc.EncryptRecord(CONTENT_ALERT, alertPayload.AsSlice()) {
+			self.writeCipherBox.Set(0, wc)
+			_ = SendAllTcp(self.tcp, rec)
+		}
+		self.tcp.Close()
+	}
+}
+
+/// TLCP 1.1 client entry points.
+pub struct TlcpClient {}
+
+def TlcpClient {
+	/// Connects to `host:port` over TCP and completes a GM/T 0024-2014 TLCP 1.1 handshake.
+	pub fun Connect(host: String, port: I64, cfg: TlcpClientConfig) -> TlcpStream ! TlcpError {
+		if port <= 0 || port > 65535 {
+			return .Err(TlcpError.New(.Io, "tlcp: invalid port: " + port.ToString()))
+		}
+		let addrs = match net.Resolve(host) {
+			.Ok(xs) => xs
+			.Err(e) => {
+				// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS Resolve("localhost") fallback)
+				if EqIgnoreCaseAscii(host, "localhost") {
+					let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+					loopback
+				} else {
+					return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
+				}
+			}
+		}
+		if addrs.Len() == 0 {
+			return .Err(TlcpError.New(.Io, "tlcp: no addresses resolved for " + host))
+		}
+		let connectTimeoutMs = if cfg.readTimeoutMs > 0 { cfg.readTimeoutMs } else { 30000 }
+		let connectOpts = net.ConnectOptions{
+			timeout: time.Duration.FromMillis(connectTimeoutMs)
+			noDelay: true
+			keepAlive: false
+		}
+		var lastErr = ""
+		var i: I64 = 0
+		for i < addrs.Len() {
+			let addr = net.SocketAddr.New(addrs[i], port as U16)
+			match net.TcpStream.ConnectWith(addr, connectOpts) {
+				.Ok(s) => {
+					var tcp = s
+					if cfg.readTimeoutMs > 0 {
+						tcp.SetReadTimeout(time.Duration.FromMillis(cfg.readTimeoutMs))
+					}
+					if cfg.writeTimeoutMs > 0 {
+						tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.writeTimeoutMs))
+					}
+					_ = tcp.SetNoDelay(true)
+					let verifyName = if cfg.serverName.Len() > 0 { cfg.serverName } else { host }
+					match TlcpClient.Handshake(tcp, verifyName, cfg) {
+						.Ok(stream) => return .Ok(stream)
+						.Err(e) => {
+							tcp.Close()
+							return .Err(e)
+						}
+					}
+				}
+				.Err(e) => {
+					lastErr = e.ToString()
+				}
+			}
+			i += 1
+		}
+		.Err(ClassifyNetError("connect " + host + ":" + port.ToString(), lastErr))
+	}
+
+	/// Performs a TLCP 1.1 client handshake over an already-connected `std.net.TcpStream`.
+	pub fun Handshake(tcp: net.TcpStream, serverName: String, cfg: TlcpClientConfig) -> TlcpStream ! TlcpError {
+		var conn = tcp
+		if cfg.readTimeoutMs > 0 {
+			conn.SetReadTimeout(time.Duration.FromMillis(cfg.readTimeoutMs))
+		}
+		if cfg.writeTimeoutMs > 0 {
+			conn.SetWriteTimeout(time.Duration.FromMillis(cfg.writeTimeoutMs))
+		}
+		let nowSec = time.SystemTime.Now().UnixSeconds()
+		var hs = try TlcpClientHandshake.NewAt(cfg, serverName, nowSec)
+		let firstFlight = try hs.Start()
+		try SendAllTcp(conn, firstFlight)
+
+		let readBuf = List[U8].WithCapacity(4096)
+		for !hs.IsComplete() {
+			readBuf.Clear()
+			let got = match conn.Read(readBuf, 16384) {
+				.Ok(n) => n
+				.Err(e) => return .Err(ClassifyNetError("handshake read", e.ToString()))
+			}
+			if got == 0 {
+				return .Err(TlcpError.New(.Io, "tlcp: unexpected EOF during client handshake"))
+			}
+			let out = try hs.Feed(readBuf.AsSlice())
+			if out.Len() > 0 {
+				try SendAllTcp(conn, out)
+			}
+		}
+		let sess = try hs.TakeEstablished()
+		.Ok(TlcpStream.FromSession(conn, sess, cfg.limits, cfg.readTimeoutMs, cfg.writeTimeoutMs))
+	}
+}
+
+/// TLCP 1.1 server entry points.
+pub struct TlcpServer {}
+
+def TlcpServer {
+	/// Performs a TLCP 1.1 server handshake over an accepted `std.net.TcpStream`.
+	pub fun Accept(tcp: net.TcpStream, srvCfg: TlcpServerConfig) -> TlcpStream ! TlcpError {
+		var conn = tcp
+		if srvCfg.readTimeoutMs > 0 {
+			conn.SetReadTimeout(time.Duration.FromMillis(srvCfg.readTimeoutMs))
+		}
+		if srvCfg.writeTimeoutMs > 0 {
+			conn.SetWriteTimeout(time.Duration.FromMillis(srvCfg.writeTimeoutMs))
+		}
+		let nowSec = time.SystemTime.Now().UnixSeconds()
+		var hs = try TlcpServerHandshake.NewAt(srvCfg, nowSec)
+
+		let readBuf = List[U8].WithCapacity(4096)
+		for !hs.IsComplete() {
+			readBuf.Clear()
+			let got = match conn.Read(readBuf, 16384) {
+				.Ok(n) => n
+				.Err(e) => return .Err(ClassifyNetError("handshake read", e.ToString()))
+			}
+			if got == 0 {
+				return .Err(TlcpError.New(.Io, "tlcp: unexpected EOF during server handshake"))
+			}
+			let out = try hs.Feed(readBuf.AsSlice())
+			if out.Len() > 0 {
+				try SendAllTcp(conn, out)
+			}
+		}
+		let sess = try hs.TakeEstablished()
+		.Ok(TlcpStream.FromSession(conn, sess, srvCfg.limits, srvCfg.readTimeoutMs, srvCfg.writeTimeoutMs))
+	}
+}

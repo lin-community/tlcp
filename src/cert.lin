@@ -1,0 +1,265 @@
+//! Dual-certificate KeyUsage separation, SM2 chain verification, and hostname matching.
+
+import asn1
+import gm
+
+/// Parsed and validated TLCP dual-certificate bundle (signing cert + encryption cert).
+pub struct VerifiedDualCerts {
+	pub signCert: asn1.X509Summary
+	pub encCert: asn1.X509Summary
+	pub signPubKey: gm.Sm2PublicKey
+	pub encPubKey: gm.Sm2PublicKey
+}
+
+/// Strictly enforces GM/T 0024-2014 dual-certificate KeyUsage separation:
+/// - Signing certificate MUST carry `digitalSignature` (`KU_DIGITAL_SIGNATURE`).
+/// - Encryption certificate MUST carry `keyEncipherment` (`KU_KEY_ENCIPHERMENT`) or
+///   `dataEncipherment` (`KU_DATA_ENCIPHERMENT`).
+pub fun ValidateDualCertKeyUsage(signCert: asn1.X509Summary, encCert: asn1.X509Summary) -> Unit ! TlcpError {
+	if !signCert.hasKeyUsage || signCert.keyUsageBits & asn1.KU_DIGITAL_SIGNATURE == 0u32 {
+		return .Err(TlcpError.New(.KeyUsageMismatch, "tlcp: signing certificate missing digitalSignature KeyUsage"))
+	}
+	let encMask = asn1.KU_KEY_ENCIPHERMENT | asn1.KU_DATA_ENCIPHERMENT
+	if !encCert.hasKeyUsage || encCert.keyUsageBits & encMask == 0u32 {
+		return .Err(TlcpError.New(.KeyUsageMismatch, "tlcp: encryption certificate missing keyEncipherment/dataEncipherment KeyUsage"))
+	}
+	.Ok(.())
+}
+
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { return b + 32u8 }
+	b
+}
+
+fun EqIgnoreCaseAscii(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() { return false }
+	var i: I64 = 0
+	for i < ab.Len() {
+		if AsciiLowerByte(ab[i]) != AsciiLowerByte(bb[i]) { return false }
+		i += 1
+	}
+	true
+}
+
+/// Matches a DNS pattern (exact or single-label left wildcard `*.example.com`) against `host`.
+fun MatchDnsPattern(pattern: String, host: String) -> Bool {
+	if pattern.Len() == 0 || host.Len() == 0 { return false }
+	if EqIgnoreCaseAscii(pattern, host) { return true }
+	let pb = pattern.Bytes()
+	let hb = host.Bytes()
+	if pb.Len() >= 3 && pb[0] == b'*' && pb[1] == b'.' {
+		// Suffix after '*' must contain at least one more dot (prevent `*.com` over-broad matching).
+		var dotCount: I64 = 0
+		var pi: I64 = 2
+		for pi < pb.Len() {
+			if pb[pi] == b'.' {
+				dotCount += 1
+			}
+			pi += 1
+		}
+		if dotCount < 1 { return false }
+		// Find first dot in host; wildcard matches exactly one non-empty label.
+		var firstDot: I64 = -1
+		var hi: I64 = 0
+		for hi < hb.Len() {
+			if hb[hi] == b'.' {
+				firstDot = hi
+				break
+			}
+			hi += 1
+		}
+		if firstDot <= 0 { return false }
+		let suffixLen = pb.Len() - 1
+		if hb.Len() - firstDot != suffixLen { return false }
+		var k: I64 = 0
+		for k < suffixLen {
+			if AsciiLowerByte(pb[1 + k]) != AsciiLowerByte(hb[firstDot + k]) {
+				return false
+			}
+			k += 1
+		}
+		return true
+	}
+	false
+}
+
+/// Verifies that `serverName` matches the certificate's SAN entries (DNS/IP), or CN when no SAN is present.
+pub fun VerifyHostnameMatch(cert: asn1.X509Summary, serverName: String) -> Unit ! TlcpError {
+	if serverName.Len() == 0 { return .Ok(.()) }
+	if cert.sanDns.Len() > 0 || cert.sanIps.Len() > 0 {
+		var i: I64 = 0
+		for i < cert.sanDns.Len() {
+			if MatchDnsPattern(cert.sanDns[i], serverName) { return .Ok(.()) }
+			i += 1
+		}
+		var j: I64 = 0
+		for j < cert.sanIps.Len() {
+			if EqIgnoreCaseAscii(cert.sanIps[j], serverName) { return .Ok(.()) }
+			j += 1
+		}
+		return .Err(TlcpError.New(.BadCert, "tlcp: certificate SAN does not match serverName '" + serverName + "'"))
+	}
+	if cert.subjectCn.Len() > 0 && MatchDnsPattern(cert.subjectCn, serverName) {
+		return .Ok(.())
+	}
+	.Err(TlcpError.New(.BadCert, "tlcp: certificate subject does not match serverName '" + serverName + "'"))
+}
+
+fun VerifyCertValidityAt(cert: asn1.X509Summary, nowSec: I64, role: String) -> Unit ! TlcpError {
+	if nowSec < cert.notBeforeSec {
+		return .Err(TlcpError.New(.BadCert, "tlcp: " + role + " certificate not yet valid"))
+	}
+	if nowSec > cert.notAfterSec {
+		return .Err(TlcpError.New(.BadCert, "tlcp: " + role + " certificate expired"))
+	}
+	.Ok(.())
+}
+
+fun VerifySm2CertSignature(cert: asn1.X509Summary, issuer: asn1.X509Summary) -> Bool {
+	if cert.sigAlgOid != asn1.OID_SM2_WITH_SM3 { return false }
+	let issuerPub = match Sm2KeyFromX509(issuer) {
+		.Ok(pk) => pk
+		.Err(_) => return false
+	}
+	let sig = match gm.Sm2Signature.FromDerBytes(cert.signatureBytes) {
+		.Ok(s) => s
+		.Err(_) => return false
+	}
+	gm.Sm2Verify(issuerPub, gm.Sm2DefaultUserId(), cert.tbsDer, sig)
+}
+
+fun BytesEqualSlice(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermediates: List[asn1.X509Summary], roots: List[asn1.X509Summary], rootDers: List[List[U8]], nowSec: I64, maxDepth: I64, role: String) -> Unit ! TlcpError {
+	try VerifyCertValidityAt(leaf, nowSec, role)
+
+	// 1. Direct pinned trust match.
+	var r: I64 = 0
+	for r < rootDers.Len() {
+		if BytesEqualSlice(leafDer, rootDers[r].AsSlice()) { return .Ok(.()) }
+		r += 1
+	}
+
+	// 2. Walk chain up to maxDepth looking for a trusted root CA signature.
+	var current = leaf
+	var depth: I64 = 0
+	for depth <= maxDepth {
+		// Check direct issuance by any trusted root CA.
+		var ri: I64 = 0
+		for ri < roots.Len() {
+			let root = roots[ri]
+			if current.issuerCn == root.subjectCn {
+				if root.isCa && root.hasKeyUsage && root.keyUsageBits & asn1.KU_KEY_CERT_SIGN == 0u32 {
+					ri += 1
+					continue
+				}
+				if VerifyCertValidityAt(root, nowSec, "root CA").IsOk() && VerifySm2CertSignature(current, root) {
+					return .Ok(.())
+				}
+			}
+			ri += 1
+		}
+
+		// Try advancing via an intermediate CA certificate.
+		var foundInter = false
+		var ii: I64 = 0
+		for ii < intermediates.Len() {
+			let inter = intermediates[ii]
+			if current.issuerCn == inter.subjectCn && inter.isCa {
+				if inter.hasKeyUsage && inter.keyUsageBits & asn1.KU_KEY_CERT_SIGN == 0u32 {
+					ii += 1
+					continue
+				}
+				if VerifyCertValidityAt(inter, nowSec, "intermediate CA").IsOk() && VerifySm2CertSignature(current, inter) {
+					current = inter
+					foundInter = true
+					break
+				}
+			}
+			ii += 1
+		}
+		if !foundInter { break }
+		depth += 1
+	}
+
+	.Err(TlcpError.New(.BadCert, "tlcp: " + role + " certificate not signed by trusted CA"))
+}
+
+/// Parses and validates a TLCP dual-certificate chain (`[signCert, encCert, ...intermediates]`).
+///
+/// KeyUsage separation is ALWAYS enforced regardless of `skipTrustVerify`.
+/// When `skipTrustVerify` is `false`, validity times (against `nowSec`), CA trust & SM2 signatures,
+/// and optional `serverName` hostname matching are all strictly verified.
+pub fun VerifyDualCertChainAt(certsDer: List[List[U8]], rootCasDer: List[List[U8]], serverName: String, nowSec: I64, skipTrustVerify: Bool, limits: TlcpLimits) -> VerifiedDualCerts ! TlcpError {
+	if certsDer.Len() < 2 {
+		return .Err(TlcpError.New(.BadCert, "tlcp: dual-certificate chain requires at least 2 certificates (signing + encryption)"))
+	}
+	if certsDer.Len() > limits.maxCertChainLen {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: certificate chain length exceeds limit"))
+	}
+	let asnLimits = asn1.Asn1Limits{ maxBytes: limits.maxCertDerBytes; maxDepth: 64; maxNodes: 16384 }
+	let signCert = match asn1.ParseX509SummaryWithLimits(certsDer[0].AsSlice(), asnLimits) {
+		.Ok(s) => s
+		.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid signing certificate: " + e.ToString()))
+	}
+	let encCert = match asn1.ParseX509SummaryWithLimits(certsDer[1].AsSlice(), asnLimits) {
+		.Ok(s) => s
+		.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid encryption certificate: " + e.ToString()))
+	}
+
+	// Hard security line: always enforce dual-cert KeyUsage separation!
+	try ValidateDualCertKeyUsage(signCert, encCert)
+
+	let signPubKey = try Sm2KeyFromX509(signCert)
+	let encPubKey = try Sm2KeyFromX509(encCert)
+
+	if !skipTrustVerify {
+		if rootCasDer.Len() == 0 {
+			return .Err(TlcpError.New(.BadCert, "tlcp: no trusted root CAs configured"))
+		}
+		let roots = List[asn1.X509Summary].WithCapacity(rootCasDer.Len())
+		var ri: I64 = 0
+		for ri < rootCasDer.Len() {
+			match asn1.ParseX509SummaryWithLimits(rootCasDer[ri].AsSlice(), asnLimits) {
+				.Ok(rc) => {
+					roots.Push(rc)
+				}
+				.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid root CA certificate: " + e.ToString()))
+			}
+			ri += 1
+		}
+		let intermediates = List[asn1.X509Summary].WithCapacity(certsDer.Len() - 2)
+		var ii: I64 = 2
+		for ii < certsDer.Len() {
+			match asn1.ParseX509SummaryWithLimits(certsDer[ii].AsSlice(), asnLimits) {
+				.Ok(ic) => {
+					intermediates.Push(ic)
+				}
+				.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid intermediate certificate: " + e.ToString()))
+			}
+			ii += 1
+		}
+		try VerifyLeafAgainstPool(signCert, certsDer[0].AsSlice(), intermediates, roots, rootCasDer, nowSec, limits.maxCertChainLen, "signing")
+		try VerifyLeafAgainstPool(encCert, certsDer[1].AsSlice(), intermediates, roots, rootCasDer, nowSec, limits.maxCertChainLen, "encryption")
+		if serverName.Len() > 0 {
+			try VerifyHostnameMatch(signCert, serverName)
+		}
+	}
+
+	.Ok(VerifiedDualCerts{
+		signCert: signCert
+		encCert: encCert
+		signPubKey: signPubKey
+		encPubKey: encPubKey
+	})
+}

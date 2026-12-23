@@ -1,0 +1,114 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import gm
+
+struct TestPki {
+	caCertDer: List[U8]
+	srvSignCertDer: List[U8]
+	srvSignKey: List[U8]
+	srvEncCertDer: List[U8]
+	srvEncKey: List[U8]
+	cliSignCertDer: List[U8]
+	cliSignKey: List[U8]
+	cliEncCertDer: List[U8]
+	cliEncKey: List[U8]
+	caKey: gm.Sm2PrivateKey
+}
+
+fun MakeDeterministicSm2Key(seedByte: U8) -> gm.Sm2PrivateKey {
+	let raw = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 31 {
+		raw.Push((i * 7 + seedByte as I64 & 0xFF) as U8)
+		i += 1
+	}
+	raw.Push(seedByte | 1u8)
+	match gm.Sm2PrivateKey.FromBytes(raw) {
+		.Ok(k) => k
+		.Err(e) => panic ("test key: " + e)
+	}
+}
+
+fun IssueSm2Cert(subjectCn: String, issuerCn: String, serialByte: U8, notBefore: String, notAfter: String, subjectPub: gm.Sm2PublicKey, issuerPriv: gm.Sm2PrivateKey, sans: List[String], isCa: Bool, keyUsage: I64) -> List[U8] {
+	let spki = match BuildSm2SpkiDer(subjectPub) {
+		.Ok(s) => s
+		.Err(e) => panic ("spki: " + e.ToString())
+	}
+	let serial: List[U8] = [0x01u8, serialByte]
+	match asn1.BuildSelfSignedCertDer(subjectCn, issuerCn, serial.AsSlice(), notBefore, notAfter, spki.AsSlice(), asn1.OID_SM2_WITH_SM3, sans, isCa, keyUsage, (tbs: Slice[U8]) => {
+		let tbsList = SliceToList(tbs)
+		match gm.Sm2Sign(issuerPriv, gm.Sm2DefaultUserId(), tbsList) {
+			.Ok(sig) => .Ok(sig.ToDerBytes())
+			.Err(e) => .Err(e)
+		}
+	}) {
+		.Ok(der) => der
+		.Err(e) => panic ("issue cert: " + e.ToString())
+	}
+}
+
+fun BuildTestPki(seedBase: U8) -> TestPki {
+	let caKey = MakeDeterministicSm2Key(seedBase)
+	let srvSignKey = MakeDeterministicSm2Key(seedBase + 1u8)
+	let srvEncKey = MakeDeterministicSm2Key(seedBase + 2u8)
+	let cliSignKey = MakeDeterministicSm2Key(seedBase + 3u8)
+	let cliEncKey = MakeDeterministicSm2Key(seedBase + 4u8)
+
+	let emptySans: List[String] = []
+	let srvSans: List[String] = ["tlcp.example.com", "127.0.0.1"]
+	let cliSans: List[String] = ["client.example.com"]
+
+	let caCert = IssueSm2Cert("Lin TLCP Test Root CA", "Lin TLCP Test Root CA", 0x10u8, "240101000000Z", "350101000000Z", caKey.PublicKey(), caKey, emptySans, true, asn1.KEY_USAGE_KEY_CERT_SIGN | asn1.KEY_USAGE_CRL_SIGN)
+	let srvSignCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x11u8, "240101000000Z", "350101000000Z", srvSignKey.PublicKey(), caKey, srvSans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let srvEncCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x12u8, "240101000000Z", "350101000000Z", srvEncKey.PublicKey(), caKey, srvSans, false, asn1.KEY_USAGE_KEY_ENCIPHERMENT | asn1.KEY_USAGE_DATA_ENCIPHERMENT)
+	let cliSignCert = IssueSm2Cert("client.example.com", "Lin TLCP Test Root CA", 0x13u8, "240101000000Z", "350101000000Z", cliSignKey.PublicKey(), caKey, cliSans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let cliEncCert = IssueSm2Cert("client.example.com", "Lin TLCP Test Root CA", 0x14u8, "240101000000Z", "350101000000Z", cliEncKey.PublicKey(), caKey, cliSans, false, asn1.KEY_USAGE_KEY_ENCIPHERMENT)
+
+	TestPki{
+		caCertDer: caCert
+		srvSignCertDer: srvSignCert
+		srvSignKey: srvSignKey.ToBytes()
+		srvEncCertDer: srvEncCert
+		srvEncKey: srvEncKey.ToBytes()
+		cliSignCertDer: cliSignCert
+		cliSignKey: cliSignKey.ToBytes()
+		cliEncCertDer: cliEncCert
+		cliEncKey: cliEncKey.ToBytes()
+		caKey: caKey
+	}
+}
+
+fun BuildServerOnlyPki(seedBase: U8) -> TestPki {
+	let caKey = MakeDeterministicSm2Key(seedBase)
+	let srvSignKey = MakeDeterministicSm2Key(seedBase + 1u8)
+	let srvEncKey = MakeDeterministicSm2Key(seedBase + 2u8)
+	let emptySans: List[String] = []
+	let srvSans: List[String] = ["tlcp.example.com", "127.0.0.1"]
+	let caCert = IssueSm2Cert("Lin TLCP Test Root CA", "Lin TLCP Test Root CA", 0x10u8, "240101000000Z", "350101000000Z", caKey.PublicKey(), caKey, emptySans, true, asn1.KEY_USAGE_KEY_CERT_SIGN | asn1.KEY_USAGE_CRL_SIGN)
+	let srvSignCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x11u8, "240101000000Z", "350101000000Z", srvSignKey.PublicKey(), caKey, srvSans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let srvEncCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x12u8, "240101000000Z", "350101000000Z", srvEncKey.PublicKey(), caKey, srvSans, false, asn1.KEY_USAGE_KEY_ENCIPHERMENT | asn1.KEY_USAGE_DATA_ENCIPHERMENT)
+	let empty: List[U8] = []
+	TestPki{
+		caCertDer: caCert
+		srvSignCertDer: srvSignCert
+		srvSignKey: srvSignKey.ToBytes()
+		srvEncCertDer: srvEncCert
+		srvEncKey: srvEncKey.ToBytes()
+		cliSignCertDer: empty
+		cliSignKey: empty
+		cliEncCertDer: empty
+		cliEncKey: empty
+		caKey: caKey
+	}
+}
+
+fun ReadExactTlcp(var s: TlcpStream, total: I64) -> List[U8] ! TlcpError {
+	let out = List[U8].WithCapacity(total)
+	for out.Len() < total {
+		let chunk = try s.Read(total - out.Len())
+		if chunk.Len() == 0 { return .Err(TlcpError.New(.Io, "tlcp: premature EOF")) }
+		AppendSlice(out, chunk.AsSlice())
+	}
+	.Ok(out)
+}

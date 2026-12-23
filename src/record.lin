@@ -1,0 +1,418 @@
+//! GM/T 0024-2014 TLCP 1.1 record layer: SM4-GCM-SM3 (0xE053) and constant-time SM4-CBC-SM3 (0xE013).
+
+import gm
+import std.rand
+
+/// A framed raw TLCP wire record (`5-byte header + fragment`).
+pub struct RawRecord {
+	pub contentType: U8
+	pub version: U16
+	pub fragment: List[U8]
+}
+
+/// Encodes an unencrypted TLCP 1.1 record (`contentType || 0x01 0x01 || len_be16 || payload`).
+pub fun EncodePlaintextRecord(contentType: U8, payload: Slice[U8]) -> List[U8] ! TlcpError {
+	if payload.Len() > MAX_TLCP_PLAINTEXT_LEN {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext record exceeds 16 KiB"))
+	}
+	let out = List[U8].WithCapacity(5 + payload.Len())
+	out.Push(contentType)
+	out.Push(TLCP_VERSION_MAJOR)
+	out.Push(TLCP_VERSION_MINOR)
+	PushBeU16(out, payload.Len() as U16)
+	AppendSlice(out, payload)
+	.Ok(out)
+}
+
+/// Result of attempting to parse one complete record from a wire buffer.
+pub struct ParsedRecordStep {
+	pub hasRecord: Bool
+	pub record: RawRecord
+	pub consumed: I64
+}
+
+/// Attempts to parse a single TLCP record from `buf[off..buf.Len()]` enforcing `limits`.
+/// Returns `hasRecord = false` if more bytes are needed.
+pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRecordStep ! TlcpError {
+	let avail = buf.Len() - off
+	if avail < 5 {
+		let empty: List[U8] = []
+		return .Ok(ParsedRecordStep{
+			hasRecord: false
+			record: RawRecord{ contentType: 0u8; version: 0u16; fragment: empty }
+			consumed: 0
+		})
+	}
+	let contentType = buf[off]
+	let version = ReadBeU16(buf, off + 1)
+	let recLen = ReadBeU16(buf, off + 3) as I64
+	if contentType < CONTENT_CHANGE_CIPHER_SPEC || contentType > CONTENT_APPLICATION_DATA {
+		return .Err(TlcpError.New(.Protocol, "tlcp: unknown record content type"))
+	}
+	if version != TLCP_VERSION {
+		return .Err(TlcpError.New(.Downgrade, "tlcp: unsupported record version 0x" + FormatHexU16(version)))
+	}
+	if recLen > limits.maxRecordCiphertextBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: record_overflow (" + recLen.ToString() + " bytes)"))
+	}
+	if avail < 5 + recLen {
+		let empty: List[U8] = []
+		return .Ok(ParsedRecordStep{
+			hasRecord: false
+			record: RawRecord{ contentType: 0u8; version: 0u16; fragment: empty }
+			consumed: 0
+		})
+	}
+	let frag = SliceToList(buf[off + 5..off + 5 + recLen])
+	.Ok(ParsedRecordStep{
+		hasRecord: true
+		record: RawRecord{ contentType: contentType; version: version; fragment: frag }
+		consumed: 5 + recLen
+	})
+}
+
+fun FormatHexU16(v: U16) -> String {
+	let hex: Slice[U8] = b"0123456789abcdef"
+	let out = List[U8].WithCapacity(4)
+	out.Push(hex[(v >> 12 & 0xFu16) as I64])
+	out.Push(hex[(v >> 8 & 0xFu16) as I64])
+	out.Push(hex[(v >> 4 & 0xFu16) as I64])
+	out.Push(hex[(v & 0xFu16) as I64])
+	String.FromBytes(out.AsSlice())
+}
+
+// ===== Branchless Constant-Time Primitives (for Lucky-13-resistant SM4-CBC) =====
+
+/// Returns `0xFFu8` when `a < b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+fun CtLtMaskU8(a: I64, b: I64) -> U8 {
+	let diff = a as U64 - b as U64
+	let bit = diff >> 63
+	(0u64 - bit) as U8
+}
+
+/// Returns `0xFFu8` when `a <= b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+fun CtLeMaskU8(a: I64, b: I64) -> U8 {
+	CtLtMaskU8(a, b + 1)
+}
+
+/// Returns `0xFFu8` when `a == b`, else `0x00u8`, without data-dependent branches.
+fun CtEqMaskU8(a: I64, b: I64) -> U8 {
+	let x = (a ^ b) as U64
+	let nz = (x | 0u64 - x) >> 63
+	(0u64 - (nz ^ 1u64)) as U8
+}
+
+/// Constant-time selection: returns `a` if `chooseA == 0xFFu8`, else `b` (when `chooseA == 0x00u8`).
+fun CtSelectI64(a: I64, b: I64, chooseA: U8) -> I64 {
+	let mask = 0u64 - (chooseA & 1u8) as U64
+	let au = a as U64
+	let bu = b as U64
+	(bu ^ mask & (au ^ bu)) as I64
+}
+
+/// Stateful per-direction TLCP 1.1 record cipher supporting `ECC_SM4_GCM_SM3` and `ECC_SM4_CBC_SM3`.
+pub struct TlcpRecordCipher {
+	suite: TlcpSuite
+	sm4: gm.Sm4Cipher
+	encKey: List[U8]
+	macKey: List[U8]
+	implicitIv: List[U8]
+	seq: U64
+	limits: TlcpLimits
+}
+
+def TlcpRecordCipher {
+	/// Constructs a new per-direction record cipher with sequence number initialized to `0`.
+	pub fun New(suite: TlcpSuite, encKey: List[U8], macKey: List[U8], implicitIv: List[U8], limits: TlcpLimits) -> TlcpRecordCipher ! TlcpError {
+		try limits.Validate()
+		if encKey.Len() != 16 {
+			return .Err(TlcpError.New(.Handshake, "tlcp: SM4 key must be 16 bytes"))
+		}
+		match suite {
+			.EccSm4GcmSm3 => {
+				if implicitIv.Len() != 4 {
+					return .Err(TlcpError.New(.Handshake, "tlcp: SM4-GCM implicit IV must be 4 bytes"))
+				}
+			}
+			.EccSm4CbcSm3 => {
+				if macKey.Len() != 32 {
+					return .Err(TlcpError.New(.Handshake, "tlcp: SM4-CBC HMAC-SM3 key must be 32 bytes"))
+				}
+			}
+		}
+		let sm4 = match gm.Sm4Cipher.New(encKey) {
+			.Ok(c) => c
+			.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e))
+		}
+		.Ok(TlcpRecordCipher{
+			suite: suite
+			sm4: sm4
+			encKey: encKey
+			macKey: macKey
+			implicitIv: implicitIv
+			seq: 0u64
+			limits: limits
+		})
+	}
+
+	/// Returns the active cipher suite.
+	pub fun Suite(self) -> TlcpSuite {
+		self.suite
+	}
+
+	/// Returns the current 64-bit record sequence number.
+	pub fun SequenceNumber(self) -> U64 {
+		self.seq
+	}
+
+	/// Encrypts `plaintext` into a complete 5-byte-framed TLCP 1.1 record.
+	/// For deterministic testing, callers may pass `explicitIv` (8B for GCM or 16B for CBC);
+	/// pass an empty slice for standard operation (seq_num nonce for GCM, OS CSPRNG IV for CBC).
+	pub fun EncryptRecordWithIv(var self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> List[U8] ! TlcpError {
+		if plaintext.Len() > self.limits.maxRecordPlaintextBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext exceeds maxRecordPlaintextBytes"))
+		}
+		if self.seq == 0xFFFFFFFFFFFFFFFFu64 {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: record sequence number exhausted"))
+		}
+		let frag = match self.suite {
+			.EccSm4GcmSm3 => try self.EncryptGcmFragment(contentType, plaintext, explicitIv)
+			.EccSm4CbcSm3 => try self.EncryptCbcFragment(contentType, plaintext, explicitIv)
+		}
+		if frag.Len() > self.limits.maxRecordCiphertextBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
+		}
+		self.seq = self.seq + 1u64
+		let out = List[U8].WithCapacity(5 + frag.Len())
+		out.Push(contentType)
+		out.Push(TLCP_VERSION_MAJOR)
+		out.Push(TLCP_VERSION_MINOR)
+		PushBeU16(out, frag.Len() as U16)
+		AppendSlice(out, frag.AsSlice())
+		.Ok(out)
+	}
+
+	/// Encrypts `plaintext` into a complete TLCP 1.1 record using standard nonce/IV generation.
+	pub fun EncryptRecord(var self, contentType: U8, plaintext: Slice[U8]) -> List[U8] ! TlcpError {
+		let empty: List[U8] = []
+		self.EncryptRecordWithIv(contentType, plaintext, empty.AsSlice())
+	}
+
+	/// Authenticates and decrypts a TLCP 1.1 record fragment.
+	pub fun DecryptRecord(var self, contentType: U8, version: U16, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+		if version != TLCP_VERSION {
+			return .Err(TlcpError.New(.Downgrade, "tlcp: invalid encrypted record version"))
+		}
+		if fragment.Len() > self.limits.maxRecordCiphertextBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: record_overflow"))
+		}
+		if self.seq == 0xFFFFFFFFFFFFFFFFu64 {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: record sequence number exhausted"))
+		}
+		let plain = match self.suite {
+			.EccSm4GcmSm3 => try self.DecryptGcmFragment(contentType, fragment)
+			.EccSm4CbcSm3 => try self.DecryptCbcFragmentCt(contentType, fragment)
+		}
+		self.seq = self.seq + 1u64
+		.Ok(plain)
+	}
+
+	fun BuildRecordAad(self, contentType: U8, plainLen: I64) -> List[U8] {
+		let aad = List[U8].WithCapacity(13)
+		PushBeU64(aad, self.seq)
+		aad.Push(contentType)
+		aad.Push(TLCP_VERSION_MAJOR)
+		aad.Push(TLCP_VERSION_MINOR)
+		PushBeU16(aad, plainLen as U16)
+		aad
+	}
+
+	fun EncryptGcmFragment(self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> List[U8] ! TlcpError {
+		let explicitNonce = if explicitIv.Len() == 8 {
+			SliceToList(explicitIv)
+		} else {
+			let n = List[U8].WithCapacity(8)
+			PushBeU64(n, self.seq)
+			n
+		}
+		let nonce = List[U8].WithCapacity(12)
+		AppendSlice(nonce, self.implicitIv.AsSlice())
+		AppendSlice(nonce, explicitNonce.AsSlice())
+		let aad = self.BuildRecordAad(contentType, plaintext.Len())
+		let ctTag = match gm.Sm4GcmSeal(self.encKey, nonce, SliceToList(plaintext), aad) {
+			.Ok(v) => v
+			.Err(e) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: SM4-GCM seal failed: " + e))
+		}
+		let frag = List[U8].WithCapacity(8 + ctTag.Len())
+		AppendSlice(frag, explicitNonce.AsSlice())
+		AppendSlice(frag, ctTag.AsSlice())
+		.Ok(frag)
+	}
+
+	fun DecryptGcmFragment(self, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+		// Minimum fragment: 8-byte explicit nonce + 16-byte GCM tag.
+		if fragment.Len() < 24 {
+			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+		let ptLen = fragment.Len() - 24
+		if ptLen > self.limits.maxRecordPlaintextBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext record_overflow"))
+		}
+		let nonce = List[U8].WithCapacity(12)
+		AppendSlice(nonce, self.implicitIv.AsSlice())
+		AppendSlice(nonce, fragment[0..8])
+		let aad = self.BuildRecordAad(contentType, ptLen)
+		let ctTag = SliceToList(fragment[8..fragment.Len()])
+		match gm.Sm4GcmOpen(self.encKey, nonce, ctTag, aad) {
+			.Ok(pt) => .Ok(pt)
+			.Err(_) => .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+	}
+
+	fun EncryptCbcFragment(self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> List[U8] ! TlcpError {
+		let iv = if explicitIv.Len() == 16 {
+			SliceToList(explicitIv)
+		} else {
+			match rand.RandomBytes(16) {
+				.Ok(bs) => bs
+				.Err(_) => return .Err(TlcpError.New(.Protocol, "tlcp: CSPRNG failed for CBC IV"))
+			}
+		}
+		let macInput = List[U8].WithCapacity(13 + plaintext.Len())
+		let hdr = self.BuildRecordAad(contentType, plaintext.Len())
+		AppendSlice(macInput, hdr.AsSlice())
+		AppendSlice(macInput, plaintext)
+		let mac = gm.HmacSm3(self.macKey, macInput)
+
+		// TLCP 1.1 / TLS 1.1 CBC padding: padLen in 1..16, each byte = padLen - 1.
+		let bodyLen = plaintext.Len() + 32
+		let padLen = 16 - bodyLen % 16
+		let padByte = (padLen - 1) as U8
+		let padded = List[U8].WithCapacity(bodyLen + padLen)
+		AppendSlice(padded, plaintext)
+		AppendSlice(padded, mac.AsSlice())
+		var p: I64 = 0
+		for p < padLen {
+			padded.Push(padByte)
+			p += 1
+		}
+
+		let frag = ZeroBytes(16 + padded.Len())
+		var k: I64 = 0
+		for k < 16 {
+			frag.Set(k, iv[k])
+			k += 1
+		}
+		let xored = ZeroBytes(16)
+		var off: I64 = 0
+		for off < padded.Len() {
+			var i: I64 = 0
+			for i < 16 {
+				xored.Set(i, padded[off + i] ^ frag[off + i])
+				i += 1
+			}
+			match self.sm4.EncryptBlockInto(frag, 16 + off, xored, 0) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e))
+			}
+			off += 16
+		}
+		.Ok(frag)
+	}
+
+	/// Constant-time SM4-CBC decrypt + TLS/TLCP padding check + HMAC-SM3 verification.
+	/// Never branches on padding byte validity before computing and comparing HMAC-SM3,
+	/// extracts the candidate MAC without secret-dependent indexing, equalizes SM3 work,
+	/// and always returns a single uniform `.DecryptFailed` error on any mismatch.
+	fun DecryptCbcFragmentCt(self, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+		// Need 16B explicit IV + at least 3 blocks (48B: 32B MAC + >=1B pad_len rounded to 16).
+		if fragment.Len() < 64 || (fragment.Len() - 16) % 16 != 0 {
+			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+		let plainLen = fragment.Len() - 16
+		let ctBuf = SliceToList(fragment)
+		let dec = ZeroBytes(plainLen)
+		let blockTmp = ZeroBytes(16)
+		var off: I64 = 0
+		for off < plainLen {
+			match self.sm4.DecryptBlockInto(blockTmp, 0, ctBuf, 16 + off) {
+				.Ok(_) => {}
+				.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+			}
+			var i: I64 = 0
+			for i < 16 {
+				dec.Set(off + i, blockTmp[i] ^ ctBuf[off + i])
+				i += 1
+			}
+			off += 16
+		}
+
+		// 1. Constant-time padding validation across trailing min(plainLen, 256) bytes.
+		let padByte = dec[plainLen - 1] as I64
+		let totalPad = padByte + 1
+		let maxPad = plainLen - 32
+		let padRangeOk = CtLeMaskU8(totalPad, maxPad)
+		var badPad: U8 = (padRangeOk ^ 0xFFu8) & 1u8
+
+		let scanLen = if plainLen < 256 { plainLen } else { 256 }
+		var si: I64 = 0
+		for si < scanLen {
+			let inPad = CtLtMaskU8(si, totalPad) & padRangeOk
+			let diff = dec[plainLen - 1 - si] ^ padByte as U8
+			badPad = badPad | diff & inPad
+			si += 1
+		}
+
+		let rawContentLen = plainLen - 32 - totalPad
+		let contentLen = CtSelectI64(rawContentLen, 0, padRangeOk)
+		let lenWithinLimit = CtLeMaskU8(contentLen, self.limits.maxRecordPlaintextBytes)
+		badPad = badPad | (lenWithinLimit ^ 0xFFu8) & 1u8
+		let safeLen = CtSelectI64(contentLen, 0, lenWithinLimit)
+
+		// 2. Constant-time MAC extraction from window [winStart ..= plainLen - 32].
+		let winStart = if plainLen > 288 { plainLen - 288 } else { 0 }
+		let winEnd = plainLen - 32
+		let inWin = CtLeMaskU8(winStart, safeLen)
+		let macStart = CtSelectI64(safeLen, winStart, inWin)
+		let extractedMac = ZeroBytes(32)
+		var pos = winStart
+		for pos <= winEnd {
+			let eqMask = CtEqMaskU8(pos, macStart)
+			var mk: I64 = 0
+			for mk < 32 {
+				extractedMac.Set(mk, extractedMac[mk] | dec[pos + mk] & eqMask)
+				mk += 1
+			}
+			pos += 1
+		}
+
+		// 3. Unconditional HMAC-SM3 computation + dummy tail compression to equalize SM3 work.
+		let macInput = List[U8].WithCapacity(13 + safeLen)
+		let hdr = self.BuildRecordAad(contentType, safeLen)
+		AppendSlice(macInput, hdr.AsSlice())
+		AppendSlice(macInput, dec.AsSlice()[0..safeLen])
+		let expectedMac = gm.HmacSm3(self.macKey, macInput)
+
+		// Equalize SM3 hashing work across possible padding lengths (Lucky-13 mitigation).
+		var dummyHasher = gm.Sm3Hasher.New()
+		let tailLen = plainLen - safeLen
+		if tailLen > 0 {
+			dummyHasher.Write(CopyRange(dec, safeLen, plainLen))
+		}
+		let dummyDigest = dummyHasher.Finalize()
+
+		// 4. Constant-time MAC comparison + combine with padding failure flag.
+		var macDiff: U8 = 0u8
+		var k: I64 = 0
+		for k < 32 {
+			macDiff = macDiff | expectedMac[k] ^ extractedMac[k]
+			k += 1
+		}
+		// Keep dummyDigest live without affecting correctness (x ^ x == 0).
+		let keepDummy = dummyDigest[0] ^ dummyDigest[0]
+		if badPad | macDiff | keepDummy != 0u8 {
+			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+		.Ok(CopyRange(dec, 0, safeLen))
+	}
+}

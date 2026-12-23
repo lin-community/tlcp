@@ -1,0 +1,119 @@
+//! GM/T 0024-2014 §6.3 SM3-based Pseudo-Random Function (PRF) and key schedule.
+
+import gm
+
+const MAX_PRF_OUTPUT_LEN: I64 = 4096
+
+/// Derived bidirectional session key material for a TLCP 1.1 connection.
+pub struct TlcpKeyMaterial {
+	pub clientMacKey: List[U8]
+	pub serverMacKey: List[U8]
+	pub clientWriteKey: List[U8]
+	pub serverWriteKey: List[U8]
+	pub clientWriteIv: List[U8]
+	pub serverWriteIv: List[U8]
+}
+
+/// Computes the GM/T 0024-2014 `P_SM3(secret, label || seed)` PRF expansion to `outLen` bytes.
+pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -> List[U8] ! TlcpError {
+	if outLen < 0 || outLen > MAX_PRF_OUTPUT_LEN {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: PRF output length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(outLen)
+	if outLen == 0 { return .Ok(out) }
+
+	let secretList = SliceToList(secret)
+	let labelBytes = label.Bytes()
+	let fullSeed = List[U8].WithCapacity(labelBytes.Len() + seed.Len())
+	AppendSlice(fullSeed, labelBytes)
+	AppendSlice(fullSeed, seed)
+
+	var a = gm.HmacSm3(secretList, fullSeed)
+	let hmacInput = List[U8].WithCapacity(32 + fullSeed.Len())
+	for out.Len() < outLen {
+		hmacInput.Clear()
+		AppendSlice(hmacInput, a.AsSlice())
+		AppendSlice(hmacInput, fullSeed.AsSlice())
+		let block = gm.HmacSm3(secretList, hmacInput)
+		let remain = outLen - out.Len()
+		let take = if remain < block.Len() { remain } else { block.Len() }
+		var i: I64 = 0
+		for i < take {
+			out.Push(block[i])
+			i += 1
+		}
+		if out.Len() < outLen {
+			a = gm.HmacSm3(secretList, a)
+		}
+	}
+	.Ok(out)
+}
+
+/// Derives the 48-byte TLCP `master_secret` from `preMasterSecret`, `clientRandom`, and `serverRandom`.
+pub fun DeriveMasterSecret(preMasterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> List[U8] ! TlcpError {
+	if preMasterSecret.Len() != 48 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: pre_master_secret must be 48 bytes"))
+	}
+	if clientRandom.Len() != 32 || serverRandom.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: client/server random must be 32 bytes"))
+	}
+	let seed = List[U8].WithCapacity(64)
+	AppendSlice(seed, clientRandom)
+	AppendSlice(seed, serverRandom)
+	Sm3Prf(preMasterSecret, "master secret", seed.AsSlice(), 48)
+}
+
+/// Derives client/server write MAC keys, SM4 keys, and IVs from `masterSecret` (GM/T 0024-2014 §6.3.3).
+pub fun DeriveKeyMaterial(suite: TlcpSuite, masterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> TlcpKeyMaterial ! TlcpError {
+	if masterSecret.Len() != 48 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: master_secret must be 48 bytes"))
+	}
+	if clientRandom.Len() != 32 || serverRandom.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: client/server random must be 32 bytes"))
+	}
+	// GM/T 0024-2014 §6.3.3: key_block seed uses server_random || client_random.
+	let seed = List[U8].WithCapacity(64)
+	AppendSlice(seed, serverRandom)
+	AppendSlice(seed, clientRandom)
+
+	match suite {
+		.EccSm4GcmSm3 => {
+			// SM4-GCM: client_key(16) + server_key(16) + client_iv(4) + server_iv(4) = 40 bytes.
+			let kb = try Sm3Prf(masterSecret, "key expansion", seed.AsSlice(), 40)
+			let emptyMac: List[U8] = []
+			let emptyMac2: List[U8] = []
+			.Ok(TlcpKeyMaterial{
+				clientMacKey: emptyMac
+				serverMacKey: emptyMac2
+				clientWriteKey: CopyRange(kb, 0, 16)
+				serverWriteKey: CopyRange(kb, 16, 32)
+				clientWriteIv: CopyRange(kb, 32, 36)
+				serverWriteIv: CopyRange(kb, 36, 40)
+			})
+		}
+		.EccSm4CbcSm3 => {
+			// SM4-CBC-SM3: client_mac(32) + server_mac(32) + client_key(16) + server_key(16) + client_iv(16) + server_iv(16) = 128 bytes.
+			let kb = try Sm3Prf(masterSecret, "key expansion", seed.AsSlice(), 128)
+			.Ok(TlcpKeyMaterial{
+				clientMacKey: CopyRange(kb, 0, 32)
+				serverMacKey: CopyRange(kb, 32, 64)
+				clientWriteKey: CopyRange(kb, 64, 80)
+				serverWriteKey: CopyRange(kb, 80, 96)
+				clientWriteIv: CopyRange(kb, 96, 112)
+				serverWriteIv: CopyRange(kb, 112, 128)
+			})
+		}
+	}
+}
+
+/// Computes the 12-byte TLCP `Finished.verify_data` value for client or server.
+pub fun ComputeVerifyData(masterSecret: Slice[U8], isClient: Bool, transcriptHash: Slice[U8]) -> List[U8] ! TlcpError {
+	if masterSecret.Len() != 48 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: master_secret must be 48 bytes"))
+	}
+	if transcriptHash.Len() != 32 {
+		return .Err(TlcpError.New(.Handshake, "tlcp: SM3 transcript hash must be 32 bytes"))
+	}
+	let label = if isClient { "client finished" } else { "server finished" }
+	Sm3Prf(masterSecret, label, transcriptHash, 12)
+}

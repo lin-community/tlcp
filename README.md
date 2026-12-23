@@ -1,0 +1,137 @@
+# tlcp
+
+Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`SM2`/`SM3`/`SM4`) and `lin-community/asn1` (strict DER & X.509 v3).
+
+- Requires **Lin `>=0.20.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+- Pure Lin (zero FFI, zero `unsafe`, pure registry transitive dependencies)
+- Dual-certificate suites: **`ECC_SM4_GCM_SM3` (`0xE053`)** and **`ECC_SM4_CBC_SM3` (`0xE013`)**
+- Optional mutual authentication (**mTLS**) with dual client certificates (signing + encryption)
+- **Sans-IO** handshake & record state machines (`TlcpClientHandshake`, `TlcpServerHandshake`, `TlcpRecordCipher`) + target-gated (`BuildTarget.HAS_NET`) `TlcpClient`, `TlcpServer`, and `TlcpStream`
+
+## Installation
+
+Add `tlcp` to `lin.toml`:
+
+```toml
+[dependencies]
+"lin-community/tlcp" = ">=0.1.0"
+```
+
+## Quick Start
+
+### Client Connection
+
+```lin
+import std.time
+import tlcp
+
+let cfg = tlcp.TlcpClientConfig{
+	serverName: "tlcp.example.com"
+	rootCas: [rootCaDer]
+	suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	readTimeoutMs: 10000
+	writeTimeoutMs: 10000
+}
+
+var stream = match tlcp.TlcpClient.Connect("127.0.0.1", 8443, cfg) {
+	.Ok(s) => s
+	.Err(e) => panic(e.ToString())
+}
+stream.SetReadTimeout(time.Duration.FromMillis(5000))
+stream.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+let _ = stream.WriteAll("hello TLCP 1.1".Bytes())
+let reply = stream.Read(4096)
+let _ = stream.Suite()
+stream.Close()
+```
+
+### Server Acceptance (Dual Certificates + Optional mTLS)
+
+```lin
+import std.net
+import tlcp
+
+let srvCfg = tlcp.TlcpServerConfig{
+	signCertDer: serverSignCertDer
+	signKey: serverSignKey32
+	encCertDer: serverEncCertDer
+	encKey: serverEncKey32
+	suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	requireClientAuth: true
+	clientCas: [clientRootCaDer]
+}
+
+// Given an accepted `tcp: net.TcpStream`:
+var stream = match tlcp.TlcpServer.Accept(tcp, srvCfg) {
+	.Ok(s) => s
+	.Err(e) => panic(e.ToString())
+}
+let req = stream.Read(4096)
+stream.Close()
+```
+
+### GM/T 0009 `SM2Cipher` ASN.1 DER ↔ Raw `C1C3C2`
+
+```lin
+import tlcp
+
+let der = tlcp.Sm2RawC1C3C2ToAsn1Der(rawC1C3C2.AsSlice())
+let raw = tlcp.Sm2Asn1DerToRawC1C3C2(cipherDer.AsSlice())
+```
+
+## API Overview
+
+| Module | Key Exports |
+| --- | --- |
+| `errors.lin` | `TlcpErrorKind` (`Handshake`, `BadCert`, `KeyUsageMismatch`, `DecryptFailed`, `Protocol`, `Downgrade`, `LimitExceeded`, `Timeout`, `Io`), `TlcpError` |
+| `types.lin` | `TLCP_VERSION` (`0x0101`), `SUITE_ECC_SM4_GCM_SM3` (`0xE053`), `SUITE_ECC_SM4_CBC_SM3` (`0xE013`), `TlcpSuite` (`EccSm4GcmSm3`, `EccSm4CbcSm3`), `TlcpLimits`, `TlcpClientConfig`, `TlcpServerConfig` |
+| `prf.lin` | `Sm3Prf`, `DeriveMasterSecret`, `DeriveKeyMaterial`, `TlcpKeyMaterial`, `ComputeVerifyData` |
+| `sm2_wire.lin` | `Sm2RawC1C3C2ToAsn1Der`, `Sm2Asn1DerToRawC1C3C2`, `Sm2Asn1DerToRawC1C3C2WithLimits`, `BuildSm2SpkiDer`, `Sm2KeyFromX509` |
+| `cert.lin` | `VerifiedDualCerts`, `ValidateDualCertKeyUsage`, `VerifyHostnameMatch`, `VerifyDualCertChainAt` |
+| `record.lin` | `RawRecord`, `EncodePlaintextRecord`, `TryParseRecord`, `TlcpRecordCipher` (`EncryptRecord`, `EncryptRecordWithIv`, `DecryptRecord`) |
+| `handshake_msg.lin` | `BuildClientHello`/`ParseClientHello`, `BuildServerHello`/`ParseServerHello`, `BuildCertificateMessage`/`ParseCertificateMessage`, `BuildServerKeyExchange`/`VerifyServerKeyExchange`, `BuildClientKeyExchange`/`DecryptClientKeyExchange`, `BuildCertificateVerify`/`VerifyCertificateVerify`, `BuildFinishedMessage` |
+| `handshake.lin`, `handshake_server.lin` | `TlcpSessionState`, `TlcpClientHandshake` (`NewAt`, `Start`, `Feed`, `IsComplete`, `TakeEstablished`), `TlcpServerHandshake` (`NewAt`, `Feed`, `IsComplete`, `TakeEstablished`) |
+| `stream.lin` (`HAS_NET`) | `TlcpClient` (`Connect`, `Handshake`), `TlcpServer` (`Accept`), `TlcpStream` (`Read`, `WriteAll`, `WriteString`, `SetReadTimeout`, `SetWriteTimeout`, `Close`, `Suite`, `PeerSignCert`, `PeerEncCert`, `IsMutualAuth`) |
+
+## Security Hard Lines
+
+- **GM/T 0009 `SM2Cipher` DER wire interoperability**: `ClientKeyExchange` encrypts the 48-byte `PreMasterSecret` under the server encryption certificate's SM2 public key and converts between `gm`'s raw `C1C3C2` format and canonical GM/T 0009 ASN.1 DER `SM2Cipher` via `asn1`. `ServerKeyExchange` signs `client_random || server_random || uint24(len) || server_enc_cert_der` with the server signing private key using `gm.Sm2DefaultUserId()` and encodes the signature with `Sm2Signature.ToDerBytes()`.
+- **Strict dual-certificate KeyUsage separation**: Always enforced (even when `insecureSkipVerify = true`). Signing certificates lacking `digitalSignature` or encryption certificates lacking `keyEncipherment`/`dataEncipherment` are rejected immediately with `.KeyUsageMismatch`.
+- **Constant-time SM4-CBC padding + HMAC-SM3**: `DecryptRecord` for `ECC_SM4_CBC_SM3` performs branchless padding validation, constant-time MAC extraction, unconditional HMAC-SM3 computation with tail-block work equalization, and returns a single uniform `.DecryptFailed` (`tlcp: bad record mac`) error to prevent padding oracle leakage.
+- **Anti-downgrade & framing budgets**: Any protocol version other than `0x0101` (e.g., `0x0300`, `0x0301`, `0x0303`, or PreMasterSecret version rollback) is rejected with `.Downgrade`. `TlcpLimits` caps record plaintext (`16 KiB`), ciphertext (`18 KiB`), handshake message size (`128 KiB`), certificate chain length (`8`), certificate size (`64 KiB`), and queued handshake bytes (`256 KiB`).
+
+## Performance Baselines
+
+Measured with isolated `lin bench 0.20.2` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`):
+
+| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchTlcpHandshakeLoopback` | 73.3 ms | 8.6% | 77.5 ms | - | 230.5 KB | 3611 |
+| `BenchRecordSm4Gcm16KB` | 21.0 ms | 12.2% | 20.8 ms | 0.7 MB/s | 233.7 KB | 298 |
+| `BenchRecordSm4Cbc16KB` | 15.9 ms | 3.1% | 16.1 ms | 1.0 MB/s | 132.9 KB | 154 |
+| `BenchSm3Prf` | 667.7 us | 1.7% | 664.6 us | 0.2 MB/s | 13.9 KB | 446 |
+
+Reproduce locally:
+
+```bash
+lin bench . --samples 5 --time 200ms
+```
+
+## Verification
+
+```bash
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache -v .
+lin test --no-cache --race -v .
+```
+
+## Known Limitations
+
+- Session resumption tickets, OCSP Stapling, and `ECDHE_SM4_*` (`0xE051`/`0xE011`) suites are not yet included (`gm@0.1.7` does not yet export SM2-ECDH; planned after `gm@0.2.0`). Peers must support GM/T 0024-2014 dual-certificate `ECC_SM4_*` suites.
+- **Security & Compliance Disclaimer**: This package is an unaudited open-source implementation and has **NOT** obtained OSCCA / Chinese Commercial Cryptography certification (国家密码管理局商用密码认证 / 商密检测). It is intended strictly for protocol interoperability testing, education, research, and prototyping, and **MUST NOT** be used directly as a substitute for certified cryptographic modules in legally regulated cryptographic assessment (密评) production environments.
+
+## License
+
+Apache-2.0

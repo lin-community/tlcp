@@ -1,0 +1,95 @@
+//! Structured error types for GM/T 0024-2014 TLCP 1.1.
+
+/// Classification of TLCP protocol, certificate, cryptographic, and transport errors.
+pub enum TlcpErrorKind {
+	Handshake
+	BadCert
+	KeyUsageMismatch
+	DecryptFailed
+	Protocol
+	Downgrade
+	LimitExceeded
+	Timeout
+	Io
+}
+
+def TlcpErrorKind: Eq {
+	/// Returns true when both error kinds are identical.
+	pub fun Eq(self, other: TlcpErrorKind) -> Bool {
+		match self {
+			.Handshake => match other {
+				.Handshake => true
+				_ => false
+			}
+			.BadCert => match other {
+				.BadCert => true
+				_ => false
+			}
+			.KeyUsageMismatch => match other {
+				.KeyUsageMismatch => true
+				_ => false
+			}
+			.DecryptFailed => match other {
+				.DecryptFailed => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.Downgrade => match other {
+				.Downgrade => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+}
+
+def TlcpErrorKind: ToString {
+	/// Returns a stable lowercase identifier for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Handshake => "handshake"
+			.BadCert => "bad_cert"
+			.KeyUsageMismatch => "key_usage_mismatch"
+			.DecryptFailed => "decrypt_failed"
+			.Protocol => "protocol"
+			.Downgrade => "downgrade"
+			.LimitExceeded => "limit_exceeded"
+			.Timeout => "timeout"
+			.Io => "io"
+		}
+	}
+}
+
+/// Structured error returned by all fallible operations in `tlcp`.
+pub struct TlcpError {
+	pub kind: TlcpErrorKind
+	pub message: String
+}
+
+def TlcpError {
+	/// Creates a new `TlcpError` with `kind` and human-readable `message`.
+	pub fun New(kind: TlcpErrorKind, message: String) -> TlcpError {
+		TlcpError{ kind: kind; message: message }
+	}
+}
+
+def TlcpError: ToString {
+	/// Formats this error as `kind: message`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

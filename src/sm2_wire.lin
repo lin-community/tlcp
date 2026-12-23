@@ -1,0 +1,156 @@
+//! GM/T 0009-2012 SM2Cipher ASN.1 DER <-> raw C1C3C2 conversion and SM2 SPKI helpers.
+
+import asn1
+import gm
+
+/// Converts a raw uncompressed `gm` `C1C3C2` ciphertext (`0x04 || X(32) || Y(32) || C3(32) || C2`)
+/// into a canonical GM/T 0009-2012 ASN.1 DER `SM2Cipher` SEQUENCE:
+/// `SEQUENCE { XCoordinate INTEGER, YCoordinate INTEGER, HASH OCTET STRING, CipherText OCTET STRING }`.
+pub fun Sm2RawC1C3C2ToAsn1Der(raw: Slice[U8]) -> List[U8] ! TlcpError {
+	// 1-byte uncompressed prefix (0x04) + 32B X + 32B Y + 32B C3 + >=1B C2 = >=98 bytes.
+	if raw.Len() < 98 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: raw SM2 C1C3C2 ciphertext too short"))
+	}
+	if raw[0] != 0x04u8 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: raw SM2 C1C3C2 must start with 0x04 uncompressed point"))
+	}
+	let xDer = asn1.EncodeUnsignedIntegerBytes(raw[1..33])
+	let yDer = asn1.EncodeUnsignedIntegerBytes(raw[33..65])
+	let c3Der = asn1.EncodeOctetString(raw[65..97])
+	let c2Der = asn1.EncodeOctetString(raw[97..raw.Len()])
+	let body = List[U8].WithCapacity(xDer.Len() + yDer.Len() + c3Der.Len() + c2Der.Len())
+	AppendSlice(body, xDer.AsSlice())
+	AppendSlice(body, yDer.AsSlice())
+	AppendSlice(body, c3Der.AsSlice())
+	AppendSlice(body, c2Der.AsSlice())
+	.Ok(asn1.EncodeSequence(body.AsSlice()))
+}
+
+fun DecodeSm2Coord32(rawInt: List[U8]) -> List[U8] ! TlcpError {
+	let n = rawInt.Len()
+	if n == 0 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: empty SM2Cipher coordinate integer"))
+	}
+	if rawInt[0] & 0x80u8 != 0u8 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: negative SM2Cipher coordinate integer"))
+	}
+	var start: I64 = 0
+	if n > 1 && rawInt[0] == 0u8 {
+		start = 1
+	}
+	let magLen = n - start
+	if magLen > 32 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher coordinate exceeds 32 bytes"))
+	}
+	let out = List[U8].WithCapacity(32)
+	var pad = 32 - magLen
+	for pad > 0 {
+		out.Push(0u8)
+		pad -= 1
+	}
+	var i = start
+	for i < n {
+		out.Push(rawInt[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Strictly decodes a GM/T 0009-2012 ASN.1 DER `SM2Cipher` into raw uncompressed `C1C3C2` bytes
+/// (`0x04 || X(32) || Y(32) || C3(32) || C2`) consumable by `gm.Sm2Decrypt(..., .C1C3C2)`.
+pub fun Sm2Asn1DerToRawC1C3C2WithLimits(der: Slice[U8], limits: asn1.Asn1Limits) -> List[U8] ! TlcpError {
+	let doc = match asn1.ParseDerWithLimits(der, limits) {
+		.Ok(d) => d
+		.Err(e) => {
+			let kind: TlcpErrorKind = match e.kind {
+				.LimitExceeded => .LimitExceeded
+				_ => .Protocol
+			}
+			return .Err(TlcpError.New(kind, "tlcp: invalid SM2Cipher DER: " + e.ToString()))
+		}
+	}
+	if !doc.IsSequence(doc.Root()) {
+		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher root must be SEQUENCE"))
+	}
+	let parts = doc.Children(doc.Root())
+	if parts.Len() != 4 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher SEQUENCE must contain 4 fields"))
+	}
+	let xRaw = match doc.DecodeIntegerBytes(parts[0]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher XCoordinate: " + e.ToString()))
+	}
+	let yRaw = match doc.DecodeIntegerBytes(parts[1]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher YCoordinate: " + e.ToString()))
+	}
+	let c3 = match doc.DecodeOctetString(parts[2]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher HASH: " + e.ToString()))
+	}
+	let c2 = match doc.DecodeOctetString(parts[3]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher CipherText: " + e.ToString()))
+	}
+	if c3.Len() != 32 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher HASH must be 32 bytes"))
+	}
+	if c2.Len() == 0 {
+		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher CipherText must be non-empty"))
+	}
+	let x32 = try DecodeSm2Coord32(xRaw)
+	let y32 = try DecodeSm2Coord32(yRaw)
+	let out = List[U8].WithCapacity(1 + 32 + 32 + 32 + c2.Len())
+	out.Push(0x04u8)
+	AppendSlice(out, x32.AsSlice())
+	AppendSlice(out, y32.AsSlice())
+	AppendSlice(out, c3.AsSlice())
+	AppendSlice(out, c2.AsSlice())
+	.Ok(out)
+}
+
+/// Strictly decodes a GM/T 0009-2012 ASN.1 DER `SM2Cipher` using default `asn1.Asn1Limits`.
+pub fun Sm2Asn1DerToRawC1C3C2(der: Slice[U8]) -> List[U8] ! TlcpError {
+	Sm2Asn1DerToRawC1C3C2WithLimits(der, asn1.Asn1Limits.Default())
+}
+
+/// Builds a DER-encoded X.509 `SubjectPublicKeyInfo` for an SM2 public key (`id-ecPublicKey` + `OID_SM2`).
+pub fun BuildSm2SpkiDer(pubKey: gm.Sm2PublicKey) -> List[U8] ! TlcpError {
+	if !pubKey.IsValid() {
+		return .Err(TlcpError.New(.BadCert, "tlcp: invalid SM2 public key"))
+	}
+	let ecOid = match asn1.EncodeOidTlv(asn1.OID_EC_PUBLIC_KEY) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: encode EC OID: " + e.ToString()))
+	}
+	let sm2Oid = match asn1.EncodeOidTlv(asn1.OID_SM2) {
+		.Ok(v) => v
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: encode SM2 OID: " + e.ToString()))
+	}
+	let algBody = List[U8].WithCapacity(ecOid.Len() + sm2Oid.Len())
+	AppendSlice(algBody, ecOid.AsSlice())
+	AppendSlice(algBody, sm2Oid.AsSlice())
+	let algSeq = asn1.EncodeSequence(algBody.AsSlice())
+
+	let pubRaw = pubKey.ToBytes()
+	let pubBits = asn1.EncodeBitString(pubRaw.AsSlice(), 0u8)
+
+	let spkiBody = List[U8].WithCapacity(algSeq.Len() + pubBits.Len())
+	AppendSlice(spkiBody, algSeq.AsSlice())
+	AppendSlice(spkiBody, pubBits.AsSlice())
+	.Ok(asn1.EncodeSequence(spkiBody.AsSlice()))
+}
+
+/// Extracts and validates an SM2 public key from a parsed `asn1.X509Summary`.
+pub fun Sm2KeyFromX509(summary: asn1.X509Summary) -> gm.Sm2PublicKey ! TlcpError {
+	if summary.publicKeyAlgOid != asn1.OID_EC_PUBLIC_KEY && summary.publicKeyAlgOid != asn1.OID_SM2 {
+		return .Err(TlcpError.New(.BadCert, "tlcp: certificate public key algorithm is not EC/SM2"))
+	}
+	if summary.publicKeyAlgOid == asn1.OID_EC_PUBLIC_KEY && summary.publicKeyCurveOid != asn1.OID_SM2 {
+		return .Err(TlcpError.New(.BadCert, "tlcp: certificate EC curve is not SM2 (1.2.156.10197.1.301)"))
+	}
+	match gm.Sm2PublicKey.FromBytes(summary.publicKeyBytes) {
+		.Ok(pk) => .Ok(pk)
+		.Err(e) => .Err(TlcpError.New(.BadCert, "tlcp: invalid SM2 public key in certificate: " + e))
+	}
+}

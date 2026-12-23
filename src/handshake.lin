@@ -1,0 +1,441 @@
+//! Pure Sans-IO GM/T 0024-2014 TLCP 1.1 client handshake state machine and shared session types.
+//!
+//! Zero network I/O, zero system clock reads inside `*At` constructors, and hard
+//! pre-allocation budgets (`TlcpLimits`).
+
+import asn1
+import gm
+import std.rand
+
+/// Completed TLCP 1.1 session state produced by a Sans-IO handshake machine.
+pub struct TlcpSessionState {
+	pub suite: TlcpSuite
+	pub readCipher: TlcpRecordCipher
+	pub writeCipher: TlcpRecordCipher
+	pub peerSignCert: ?asn1.X509Summary
+	pub peerEncCert: ?asn1.X509Summary
+	pub mutualAuth: Bool
+	pub leftoverWire: List[U8]
+}
+
+struct HandshakeMessage {
+	msgType: U8
+	body: List[U8]
+	raw: List[U8]
+}
+
+fun TakeNextHandshakeMessage(hsBuf: List[U8], hsOffBox: List[I64], limits: TlcpLimits) -> ?HandshakeMessage ! TlcpError {
+	let off = hsOffBox[0]
+	let avail = hsBuf.Len() - off
+	if avail < 4 { return .Ok(.None) }
+	let msgType = hsBuf[off]
+	let bodyLen = ReadBeU24(hsBuf.AsSlice(), off + 1)
+	if bodyLen > limits.maxHandshakeMessageBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: handshake message exceeds maxHandshakeMessageBytes"))
+	}
+	if avail < 4 + bodyLen { return .Ok(.None) }
+	let raw = CopyRange(hsBuf, off, off + 4 + bodyLen)
+	let body = CopyRange(hsBuf, off + 4, off + 4 + bodyLen)
+	let nextOff = off + 4 + bodyLen
+	if nextOff >= hsBuf.Len() {
+		hsBuf.Clear()
+		hsOffBox.Set(0, 0)
+	} else {
+		hsOffBox.Set(0, nextOff)
+	}
+	.Ok(.Some(HandshakeMessage{ msgType: msgType; body: body; raw: raw }))
+}
+
+fun CompactWireBuffer(buf: List[U8], offBox: List[I64]) {
+	let off = offBox[0]
+	if off == 0 { return }
+	if off >= buf.Len() {
+		buf.Clear()
+		offBox.Set(0, 0)
+		return
+	}
+	if off >= 4096 {
+		let rem = CopyRange(buf, off, buf.Len())
+		buf.Clear()
+		AppendSlice(buf, rem.AsSlice())
+		offBox.Set(0, 0)
+	}
+}
+
+fun GenerateRandomBytes(n: I64) -> List[U8] ! TlcpError {
+	match rand.RandomBytes(n) {
+		.Ok(bs) => .Ok(bs)
+		.Err(_) => .Err(TlcpError.New(.Protocol, "tlcp: OS CSPRNG failed"))
+	}
+}
+
+fun SuiteOffered(offered: List[TlcpSuite], target: TlcpSuite) -> Bool {
+	var i: I64 = 0
+	for i < offered.Len() {
+		if offered[i].Code() == target.Code() { return true }
+		i += 1
+	}
+	false
+}
+
+fun ListContainsU16(xs: List[U16], target: U16) -> Bool {
+	var i: I64 = 0
+	for i < xs.Len() {
+		if xs[i] == target { return true }
+		i += 1
+	}
+	false
+}
+
+// ===== Client Sans-IO Handshake State Machine =====
+
+const CLI_INIT: I64 = 0
+const CLI_WAIT_SH: I64 = 1
+const CLI_WAIT_CERT: I64 = 2
+const CLI_WAIT_SKE: I64 = 3
+const CLI_WAIT_DONE: I64 = 4
+const CLI_WAIT_CCS: I64 = 5
+const CLI_WAIT_FIN: I64 = 6
+const CLI_DONE: I64 = 7
+
+/// Pure Sans-IO TLCP 1.1 client handshake state machine.
+pub struct TlcpClientHandshake {
+	cfg: TlcpClientConfig
+	serverName: String
+	nowSec: I64
+	state: I64
+	transcript: gm.Sm3Hasher
+	clientRandom: List[U8]
+	serverRandom: List[U8]
+	suite: TlcpSuite
+	peerSignCert: ?asn1.X509Summary
+	peerEncCert: ?asn1.X509Summary
+	serverSignPub: ?gm.Sm2PublicKey
+	serverEncPub: ?gm.Sm2PublicKey
+	serverEncCertDer: List[U8]
+	certRequested: Bool
+	masterSecret: List[U8]
+	readCipher: ?TlcpRecordCipher
+	writeCipher: ?TlcpRecordCipher
+	readEncrypted: Bool
+	wireBuf: List[U8]
+	wireOff: List[I64]
+	hsBuf: List[U8]
+	hsOff: List[I64]
+}
+
+def TlcpClientHandshake {
+	/// Creates a new Sans-IO TLCP client handshake with explicit wall-clock `nowSec`.
+	pub fun NewAt(cfg: TlcpClientConfig, serverName: String, nowSec: I64) -> TlcpClientHandshake ! TlcpError {
+		try cfg.limits.Validate()
+		if cfg.suites.Len() == 0 {
+			return .Err(TlcpError.New(.Handshake, "tlcp: client config must enable at least one cipher suite"))
+		}
+		let effName = if serverName.Len() > 0 { serverName } else { cfg.serverName }
+		let empty: List[U8] = []
+		let empty2: List[U8] = []
+		let empty3: List[U8] = []
+		let empty4: List[U8] = []
+		let empty5: List[U8] = []
+		let empty6: List[U8] = []
+		.Ok(TlcpClientHandshake{
+			cfg: cfg
+			serverName: effName
+			nowSec: nowSec
+			state: CLI_INIT
+			transcript: gm.Sm3Hasher.New()
+			clientRandom: empty
+			serverRandom: empty2
+			suite: cfg.suites[0]
+			peerSignCert: .None
+			peerEncCert: .None
+			serverSignPub: .None
+			serverEncPub: .None
+			serverEncCertDer: empty3
+			certRequested: false
+			masterSecret: empty4
+			readCipher: .None
+			writeCipher: .None
+			readEncrypted: false
+			wireBuf: empty5
+			wireOff: [0]
+			hsBuf: empty6
+			hsOff: [0]
+		})
+	}
+
+	/// Emits the initial `ClientHello` record bytes to transmit to the server.
+	pub fun Start(var self) -> List[U8] ! TlcpError {
+		if self.state != CLI_INIT {
+			return .Err(TlcpError.New(.Protocol, "tlcp: client handshake already started"))
+		}
+		let rnd = try GenerateRandomBytes(32)
+		self.clientRandom = rnd
+		let emptySid: List[U8] = []
+		let chMsg = try BuildClientHello(self.clientRandom.AsSlice(), emptySid.AsSlice(), self.cfg.suites, self.serverName)
+		self.transcript.Write(chMsg)
+		self.state = CLI_WAIT_SH
+		EncodePlaintextRecord(CONTENT_HANDSHAKE, chMsg.AsSlice())
+	}
+
+	/// Returns true when the handshake has completed and session keys are ready.
+	pub fun IsComplete(self) -> Bool {
+		self.state == CLI_DONE
+	}
+
+	/// Feeds incoming wire bytes from the server and returns outgoing record bytes to transmit.
+	pub fun Feed(var self, data: Slice[U8]) -> List[U8] ! TlcpError {
+		if self.state == CLI_INIT {
+			return .Err(TlcpError.New(.Protocol, "tlcp: call Start() before Feed()"))
+		}
+		if self.state == CLI_DONE {
+			return .Err(TlcpError.New(.Protocol, "tlcp: handshake already complete"))
+		}
+		let queued = self.wireBuf.Len() - self.wireOff[0] + data.Len()
+		if queued > self.cfg.limits.maxQueuedBytes {
+			return .Err(TlcpError.New(.LimitExceeded, "tlcp: queued handshake wire bytes exceeded"))
+		}
+		AppendSlice(self.wireBuf, data)
+
+		let outgoing: List[U8] = []
+		for self.state != CLI_DONE {
+			let step = try TryParseRecord(self.wireBuf.AsSlice(), self.wireOff[0], self.cfg.limits)
+			if !step.hasRecord { break }
+			self.wireOff.Set(0, self.wireOff[0] + step.consumed)
+			CompactWireBuffer(self.wireBuf, self.wireOff)
+
+			let rec = step.record
+			if rec.contentType == CONTENT_ALERT {
+				if rec.fragment.Len() >= 2 {
+					return .Err(TlcpError.New(.Protocol, "tlcp: server alert: " + AlertDescriptionName(rec.fragment[1])))
+				}
+				return .Err(TlcpError.New(.Protocol, "tlcp: malformed server alert"))
+			}
+			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+				if self.state != CLI_WAIT_CCS || rec.fragment.Len() != 1 || rec.fragment[0] != 1u8 {
+					return .Err(TlcpError.New(.Protocol, "tlcp: unexpected or malformed ChangeCipherSpec"))
+				}
+				if self.hsBuf.Len() - self.hsOff[0] != 0 {
+					return .Err(TlcpError.New(.Protocol, "tlcp: trailing unparsed handshake bytes before ChangeCipherSpec"))
+				}
+				self.readEncrypted = true
+				self.state = CLI_WAIT_FIN
+				continue
+			}
+			if rec.contentType != CONTENT_HANDSHAKE {
+				return .Err(TlcpError.New(.Protocol, "tlcp: unexpected record type during handshake"))
+			}
+
+			let hsPayload = if self.readEncrypted {
+				match self.readCipher {
+					.Some(rc) => {
+						var rcMut = rc
+						let pt = try rcMut.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice())
+						self.readCipher = .Some(rcMut)
+						pt
+					}
+					.None => return .Err(TlcpError.New(.Protocol, "tlcp: missing server read cipher"))
+				}
+			} else {
+				rec.fragment
+			}
+			if self.hsBuf.Len() - self.hsOff[0] + hsPayload.Len() > self.cfg.limits.maxQueuedBytes {
+				return .Err(TlcpError.New(.LimitExceeded, "tlcp: queued handshake message bytes exceeded"))
+			}
+			AppendSlice(self.hsBuf, hsPayload.AsSlice())
+
+			var loopMore = true
+			for loopMore && self.state != CLI_DONE {
+				match try TakeNextHandshakeMessage(self.hsBuf, self.hsOff, self.cfg.limits) {
+					.None => {
+						loopMore = false
+					}
+					.Some(msg) => {
+						let reply = try self.HandleServerMessage(msg)
+						AppendSlice(outgoing, reply.AsSlice())
+					}
+				}
+			}
+		}
+		.Ok(outgoing)
+	}
+
+	fun HandleServerMessage(var self, msg: HandshakeMessage) -> List[U8] ! TlcpError {
+		let emptyOut: List[U8] = []
+		if self.state == CLI_WAIT_SH {
+			if msg.msgType != HS_SERVER_HELLO {
+				return .Err(TlcpError.New(.Protocol, "tlcp: expected ServerHello"))
+			}
+			let sh = try ParseServerHello(msg.body.AsSlice())
+			if !SuiteOffered(self.cfg.suites, sh.suite) {
+				return .Err(TlcpError.New(.Handshake, "tlcp: server selected unoffered cipher suite"))
+			}
+			self.serverRandom = sh.random
+			self.suite = sh.suite
+			self.transcript.Write(msg.raw)
+			self.state = CLI_WAIT_CERT
+			return .Ok(emptyOut)
+		}
+		if self.state == CLI_WAIT_CERT {
+			if msg.msgType != HS_CERTIFICATE {
+				return .Err(TlcpError.New(.Protocol, "tlcp: expected server Certificate"))
+			}
+			let certs = try ParseCertificateMessage(msg.body.AsSlice(), self.cfg.limits)
+			let verified = try VerifyDualCertChainAt(certs, self.cfg.rootCas, self.serverName, self.nowSec, self.cfg.insecureSkipVerify, self.cfg.limits)
+			self.peerSignCert = .Some(verified.signCert)
+			self.peerEncCert = .Some(verified.encCert)
+			self.serverSignPub = .Some(verified.signPubKey)
+			self.serverEncPub = .Some(verified.encPubKey)
+			self.serverEncCertDer = certs[1]
+			self.transcript.Write(msg.raw)
+			self.state = CLI_WAIT_SKE
+			return .Ok(emptyOut)
+		}
+		if self.state == CLI_WAIT_SKE {
+			if msg.msgType != HS_SERVER_KEY_EXCHANGE {
+				return .Err(TlcpError.New(.Protocol, "tlcp: expected ServerKeyExchange"))
+			}
+			let signPub = match self.serverSignPub {
+				.Some(pk) => pk
+				.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing server signing key"))
+			}
+			try VerifyServerKeyExchange(msg.body.AsSlice(), signPub, self.clientRandom.AsSlice(), self.serverRandom.AsSlice(), self.serverEncCertDer.AsSlice())
+			self.transcript.Write(msg.raw)
+			self.state = CLI_WAIT_DONE
+			return .Ok(emptyOut)
+		}
+		if self.state == CLI_WAIT_DONE {
+			if msg.msgType == HS_CERTIFICATE_REQUEST {
+				if self.certRequested {
+					return .Err(TlcpError.New(.Protocol, "tlcp: duplicate CertificateRequest"))
+				}
+				try ParseCertificateRequest(msg.body.AsSlice())
+				self.certRequested = true
+				self.transcript.Write(msg.raw)
+				return .Ok(emptyOut)
+			}
+			if msg.msgType != HS_SERVER_HELLO_DONE {
+				return .Err(TlcpError.New(.Protocol, "tlcp: expected ServerHelloDone"))
+			}
+			if msg.body.Len() != 0 {
+				return .Err(TlcpError.New(.Protocol, "tlcp: ServerHelloDone must be empty"))
+			}
+			self.transcript.Write(msg.raw)
+			return self.BuildClientFlight()
+		}
+		if self.state == CLI_WAIT_FIN {
+			if msg.msgType != HS_FINISHED {
+				return .Err(TlcpError.New(.Protocol, "tlcp: expected server Finished"))
+			}
+			if msg.body.Len() != 12 {
+				return .Err(TlcpError.New(.Protocol, "tlcp: server Finished must be 12 bytes"))
+			}
+			let hash = self.transcript.Finalize()
+			let expected = try ComputeVerifyData(self.masterSecret.AsSlice(), false, hash.AsSlice())
+			if !gm.ConstantTimeEqual(msg.body, expected) {
+				return .Err(TlcpError.New(.DecryptFailed, "tlcp: server Finished verify_data mismatch"))
+			}
+			self.transcript.Write(msg.raw)
+			self.state = CLI_DONE
+			return .Ok(emptyOut)
+		}
+		.Err(TlcpError.New(.Protocol, "tlcp: unexpected handshake message in state"))
+	}
+
+	fun BuildClientFlight(var self) -> List[U8] ! TlcpError {
+		let out: List[U8] = []
+		var clientSignPrivOpt: ?gm.Sm2PrivateKey = .None
+
+		if self.certRequested {
+			if self.cfg.clientSignCertDer.Len() == 0 || self.cfg.clientEncCertDer.Len() == 0 || self.cfg.clientSignKey.Len() != 32 {
+				return .Err(TlcpError.New(.BadCert, "tlcp: server requested mTLS client dual certificates"))
+			}
+			let clientCerts: List[List[U8]] = [self.cfg.clientSignCertDer, self.cfg.clientEncCertDer]
+			let emptyCas: List[List[U8]] = []
+			let cliVerified = try VerifyDualCertChainAt(clientCerts, emptyCas, "", self.nowSec, true, self.cfg.limits)
+			let signPriv = match gm.Sm2PrivateKey.FromBytesWithPublicKey(self.cfg.clientSignKey, cliVerified.signPubKey) {
+				.Ok(k) => k
+				.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid client signing private key: " + e))
+			}
+			clientSignPrivOpt = .Some(signPriv)
+			let certMsg = BuildCertificateMessage(clientCerts)
+			self.transcript.Write(certMsg)
+			let certRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, certMsg.AsSlice())
+			AppendSlice(out, certRec.AsSlice())
+		}
+
+		let encPub = match self.serverEncPub {
+			.Some(pk) => pk
+			.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing server encryption key"))
+		}
+		let pmsRand = try GenerateRandomBytes(46)
+		let pms = List[U8].WithCapacity(48)
+		pms.Push(TLCP_VERSION_MAJOR)
+		pms.Push(TLCP_VERSION_MINOR)
+		AppendSlice(pms, pmsRand.AsSlice())
+
+		let ckeMsg = try BuildClientKeyExchange(encPub, pms.AsSlice())
+		self.transcript.Write(ckeMsg)
+		let ckeRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, ckeMsg.AsSlice())
+		AppendSlice(out, ckeRec.AsSlice())
+
+		if self.certRequested {
+			let signPriv = match clientSignPrivOpt {
+				.Some(k) => k
+				.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing client signing key"))
+			}
+			let cvHash = self.transcript.Finalize()
+			let cvMsg = try BuildCertificateVerify(signPriv, cvHash.AsSlice())
+			self.transcript.Write(cvMsg)
+			let cvRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, cvMsg.AsSlice())
+			AppendSlice(out, cvRec.AsSlice())
+		}
+
+		let ms = try DeriveMasterSecret(pms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
+		self.masterSecret = ms
+		let km = try DeriveKeyMaterial(self.suite, ms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
+		var writeCipher = try TlcpRecordCipher.New(self.suite, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, self.cfg.limits)
+		let readCipher = try TlcpRecordCipher.New(self.suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, self.cfg.limits)
+
+		let ccsPayload: List[U8] = [1u8]
+		let ccsRec = try EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, ccsPayload.AsSlice())
+		AppendSlice(out, ccsRec.AsSlice())
+
+		let finHash = self.transcript.Finalize()
+		let finVerify = try ComputeVerifyData(ms.AsSlice(), true, finHash.AsSlice())
+		let finMsg = try BuildFinishedMessage(finVerify.AsSlice())
+		self.transcript.Write(finMsg)
+		let finRec = try writeCipher.EncryptRecord(CONTENT_HANDSHAKE, finMsg.AsSlice())
+		AppendSlice(out, finRec.AsSlice())
+
+		self.writeCipher = .Some(writeCipher)
+		self.readCipher = .Some(readCipher)
+		self.state = CLI_WAIT_CCS
+		.Ok(out)
+	}
+
+	/// Extracts the established session keys and peer certificates once `IsComplete()` is true.
+	pub fun TakeEstablished(self) -> TlcpSessionState ! TlcpError {
+		if self.state != CLI_DONE {
+			return .Err(TlcpError.New(.Handshake, "tlcp: client handshake not complete"))
+		}
+		let rc = match self.readCipher {
+			.Some(c) => c
+			.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing read cipher"))
+		}
+		let wc = match self.writeCipher {
+			.Some(c) => c
+			.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing write cipher"))
+		}
+		let rem = CopyRange(self.wireBuf, self.wireOff[0], self.wireBuf.Len())
+		.Ok(TlcpSessionState{
+			suite: self.suite
+			readCipher: rc
+			writeCipher: wc
+			peerSignCert: self.peerSignCert
+			peerEncCert: self.peerEncCert
+			mutualAuth: self.certRequested
+			leftoverWire: rem
+		})
+	}
+}
