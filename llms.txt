@@ -1,0 +1,143 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Dual-certificate KeyUsage separation, SM2 chain verification, and hostname matching.
+- `pub struct VerifiedDualCerts { pub signCert: asn1.X509Summary pub encCert: asn1.X509Summary pub signPubKey: gm.Sm2PublicKey pub encPubKey: gm.Sm2PublicKey }` — Parsed and validated TLCP dual-certificate bundle (signing cert + encryption cert).
+- `pub fun ValidateDualCertKeyUsage(signCert: asn1.X509Summary, encCert: asn1.X509Summary) -> Result[Unit,TlcpError]` — Strictly enforces GM/T 0024-2014 dual-certificate KeyUsage separation:
+- `pub fun VerifyHostnameMatch(cert: asn1.X509Summary, serverName: String) -> Result[Unit,TlcpError]` — Verifies that `serverName` matches the certificate's SAN entries (DNS/IP), or CN when no SAN is present.
+- `pub fun VerifyDualCertChainAt(certsDer: List[List[U8]], rootCasDer: List[List[U8]], serverName: String, nowSec: I64, skipTrustVerify: Bool, limits: TlcpLimits) -> Result[VerifiedDualCerts,TlcpError]` — Parses and validates a TLCP dual-certificate chain (`[signCert, encCert, ...intermediates]`).
+- `pub enum TlcpErrorKind { Handshake BadCert KeyUsageMismatch DecryptFailed Protocol Downgrade LimitExceeded Timeout Io }` — Classification of TLCP protocol, certificate, cryptographic, and transport errors.
+- `pub fun TlcpErrorKind.Eq(self, other: TlcpErrorKind) -> Bool` — Returns true when both error kinds are identical.
+- `pub fun TlcpErrorKind.ToString(self) -> String` — Returns a stable lowercase identifier for this error kind.
+- `pub struct TlcpError { pub kind: TlcpErrorKind pub message: String }` — Structured error returned by all fallible operations in `tlcp`.
+- `pub fun TlcpError.New(kind: TlcpErrorKind, message: String) -> TlcpError` — Creates a new `TlcpError` with `kind` and human-readable `message`.
+- `pub fun TlcpError.ToString(self) -> String` — Formats this error as `kind: message`.
+- `pub struct TlcpSessionState { pub suite: TlcpSuite pub readCipher: TlcpRecordCipher pub writeCipher: TlcpRecordCipher pub peerSignCert: Option[asn1.X509Summary] pub peerEncCert: Option[asn1.X509Summary] pub mutualAuth: Bool pub leftoverWire: List[U8] }` — Completed TLCP 1.1 session state produced by a Sans-IO handshake machine.
+- `pub struct TlcpClientHandshake { /* private fields */ }` — Pure Sans-IO TLCP 1.1 client handshake state machine.
+- `pub fun TlcpClientHandshake.NewAt(cfg: TlcpClientConfig, serverName: String, nowSec: I64) -> Result[TlcpClientHandshake,TlcpError]` — Creates a new Sans-IO TLCP client handshake with explicit wall-clock `nowSec`.
+- `pub fun TlcpClientHandshake.Start(var self) -> Result[List[U8],TlcpError]` — Emits the initial `ClientHello` record bytes to transmit to the server.
+- `pub fun TlcpClientHandshake.IsComplete(self) -> Bool` — Returns true when the handshake has completed and session keys are ready.
+- `pub fun TlcpClientHandshake.Feed(var self, data: Slice[U8]) -> Result[List[U8],TlcpError]` — Feeds incoming wire bytes from the server and returns outgoing record bytes to transmit.
+- `pub fun TlcpClientHandshake.TakeEstablished(self) -> Result[TlcpSessionState,TlcpError]` — Extracts the established session keys and peer certificates once `IsComplete()` is true.
+- `pub fun EncodeHandshakeMessage(msgType: U8, body: Slice[U8]) -> List[U8]` — Wraps a handshake message body with its 4-byte TLCP handshake header (`type || len_be24`).
+- `pub struct ParsedClientHello { pub version: U16 pub random: List[U8] pub sessionId: List[U8] pub cipherSuites: List[U16] pub serverName: String }` — Parsed `ClientHello` fields.
+- `pub struct ParsedServerHello { pub version: U16 pub random: List[U8] pub sessionId: List[U8] pub suite: TlcpSuite }` — Parsed `ServerHello` fields.
+- `pub fun BuildClientHello(clientRandom: Slice[U8], sessionId: Slice[U8], suites: List[TlcpSuite], serverName: String) -> Result[List[U8],TlcpError]` — Builds a GM/T 0024-2014 `ClientHello` handshake message (with optional SNI extension).
+- `pub fun ParseClientHello(body: Slice[U8]) -> Result[ParsedClientHello,TlcpError]` — Strictly parses a `ClientHello` message body, rejecting non-`0x0101` versions with `.Downgrade`.
+- `pub fun BuildServerHello(serverRandom: Slice[U8], sessionId: Slice[U8], suite: TlcpSuite) -> Result[List[U8],TlcpError]` — Builds a GM/T 0024-2014 `ServerHello` handshake message.
+- `pub fun ParseServerHello(body: Slice[U8]) -> Result[ParsedServerHello,TlcpError]` — Strictly parses a `ServerHello` body, rejecting non-`0x0101` versions with `.Downgrade`.
+- `pub fun BuildCertificateMessage(certsDer: List[List[U8]]) -> List[U8]` — Builds a TLCP `Certificate` handshake message from a DER certificate list (`[signCert, encCert, ...]`).
+- `pub fun ParseCertificateMessage(body: Slice[U8], limits: TlcpLimits) -> Result[List[List[U8]],TlcpError]` — Parses a TLCP `Certificate` handshake message body, enforcing `limits`.
+- `pub fun BuildServerKeyExchangeParams(clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> List[U8]` — Builds the GM/T 0024-2014 §6.4.5.2 ECC `ServerKeyExchange` signed parameters:
+- `pub fun BuildServerKeyExchange(signKey: gm.Sm2PrivateKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> Result[List[U8],TlcpError]` — Builds a signed GM/T 0024-2014 ECC `ServerKeyExchange` message using `signKey` and `gm.Sm2DefaultUserId()`.
+- `pub fun VerifyServerKeyExchange(body: Slice[U8], serverSignPubKey: gm.Sm2PublicKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> Result[Unit,TlcpError]` — Parses and verifies a GM/T 0024-2014 ECC `ServerKeyExchange` message using `serverSignPubKey`.
+- `pub fun BuildCertificateRequest() -> List[U8]` — Builds a `CertificateRequest` handshake message for optional mutual TLCP (mTLS).
+- `pub fun ParseCertificateRequest(body: Slice[U8]) -> Result[Unit,TlcpError]` — Validates a `CertificateRequest` handshake message body.
+- `pub fun BuildServerHelloDone() -> List[U8]` — Builds an empty `ServerHelloDone` handshake message.
+- `pub fun BuildClientKeyExchange(serverEncPubKey: gm.Sm2PublicKey, preMasterSecret: Slice[U8]) -> Result[List[U8],TlcpError]` — Encrypts the 48-byte `preMasterSecret` under `serverEncPubKey`, converts to GM/T 0009 `SM2Cipher` DER,
+- `pub fun DecryptClientKeyExchange(body: Slice[U8], serverEncPrivKey: gm.Sm2PrivateKey) -> Result[List[U8],TlcpError]` — Decodes `ClientKeyExchange`, converts GM/T 0009 `SM2Cipher` DER -> raw `C1C3C2`,
+- `pub fun BuildCertificateVerify(clientSignKey: gm.Sm2PrivateKey, transcriptHash: Slice[U8]) -> Result[List[U8],TlcpError]` — Builds a client `CertificateVerify` handshake message signing `transcriptHash` with `clientSignKey`.
+- `pub fun VerifyCertificateVerify(body: Slice[U8], clientSignPubKey: gm.Sm2PublicKey, transcriptHash: Slice[U8]) -> Result[Unit,TlcpError]` — Verifies a client `CertificateVerify` message against `clientSignPubKey` and `transcriptHash`.
+- `pub fun BuildFinishedMessage(verifyData: Slice[U8]) -> Result[List[U8],TlcpError]` — Builds a 12-byte `Finished` handshake message.
+- `pub struct TlcpServerHandshake { /* private fields */ }` — Pure Sans-IO TLCP 1.1 server handshake state machine.
+- `pub fun TlcpServerHandshake.NewAt(cfg: TlcpServerConfig, nowSec: I64) -> Result[TlcpServerHandshake,TlcpError]` — Creates a new Sans-IO TLCP server handshake with explicit wall-clock `nowSec`.
+- `pub fun TlcpServerHandshake.IsComplete(self) -> Bool` — Returns true when the server handshake has completed and session keys are ready.
+- `pub fun TlcpServerHandshake.Feed(var self, data: Slice[U8]) -> Result[List[U8],TlcpError]` — Feeds incoming wire bytes from the client and returns outgoing record bytes to transmit.
+- `pub fun TlcpServerHandshake.TakeEstablished(self) -> Result[TlcpSessionState,TlcpError]` — Extracts the established session keys and peer certificates once `IsComplete()` is true.
+- `pub struct TlcpKeyMaterial { pub clientMacKey: List[U8] pub serverMacKey: List[U8] pub clientWriteKey: List[U8] pub serverWriteKey: List[U8] pub clientWriteIv: List[U8] pub serverWriteIv: List[U8] }` — Derived bidirectional session key material for a TLCP 1.1 connection.
+- `pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -> Result[List[U8],TlcpError]` — Computes the GM/T 0024-2014 `P_SM3(secret, label || seed)` PRF expansion to `outLen` bytes.
+- `pub fun DeriveMasterSecret(preMasterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> Result[List[U8],TlcpError]` — Derives the 48-byte TLCP `master_secret` from `preMasterSecret`, `clientRandom`, and `serverRandom`.
+- `pub fun DeriveKeyMaterial(suite: TlcpSuite, masterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> Result[TlcpKeyMaterial,TlcpError]` — Derives client/server write MAC keys, SM4 keys, and IVs from `masterSecret` (GM/T 0024-2014 §6.3.3).
+- `pub fun ComputeVerifyData(masterSecret: Slice[U8], isClient: Bool, transcriptHash: Slice[U8]) -> Result[List[U8],TlcpError]` — Computes the 12-byte TLCP `Finished.verify_data` value for client or server.
+- `pub struct RawRecord { pub contentType: U8 pub version: U16 pub fragment: List[U8] }` — A framed raw TLCP wire record (`5-byte header + fragment`).
+- `pub fun EncodePlaintextRecord(contentType: U8, payload: Slice[U8]) -> Result[List[U8],TlcpError]` — Encodes an unencrypted TLCP 1.1 record (`contentType || 0x01 0x01 || len_be16 || payload`).
+- `pub struct ParsedRecordStep { pub hasRecord: Bool pub record: RawRecord pub consumed: I64 }` — Result of attempting to parse one complete record from a wire buffer.
+- `pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> Result[ParsedRecordStep,TlcpError]` — Attempts to parse a single TLCP record from `buf[off..buf.Len()]` enforcing `limits`.
+- `pub struct TlcpRecordCipher { /* private fields */ }` — Stateful per-direction TLCP 1.1 record cipher supporting `ECC_SM4_GCM_SM3` and `ECC_SM4_CBC_SM3`.
+- `pub fun TlcpRecordCipher.New(suite: TlcpSuite, encKey: List[U8], macKey: List[U8], implicitIv: List[U8], limits: TlcpLimits) -> Result[TlcpRecordCipher,TlcpError]` — Constructs a new per-direction record cipher with sequence number initialized to `0`.
+- `pub fun TlcpRecordCipher.Suite(self) -> TlcpSuite` — Returns the active cipher suite.
+- `pub fun TlcpRecordCipher.SequenceNumber(self) -> U64` — Returns the current 64-bit record sequence number.
+- `pub fun TlcpRecordCipher.EncryptRecordWithIv(var self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> Result[List[U8],TlcpError]` — Encrypts `plaintext` into a complete 5-byte-framed TLCP 1.1 record.
+- `pub fun TlcpRecordCipher.EncryptRecord(var self, contentType: U8, plaintext: Slice[U8]) -> Result[List[U8],TlcpError]` — Encrypts `plaintext` into a complete TLCP 1.1 record using standard nonce/IV generation.
+- `pub fun TlcpRecordCipher.DecryptRecord(var self, contentType: U8, version: U16, fragment: Slice[U8]) -> Result[List[U8],TlcpError]` — Authenticates and decrypts a TLCP 1.1 record fragment.
+- `pub fun Sm2RawC1C3C2ToAsn1Der(raw: Slice[U8]) -> Result[List[U8],TlcpError]` — Converts a raw uncompressed `gm` `C1C3C2` ciphertext (`0x04 || X(32) || Y(32) || C3(32) || C2`)
+- `pub fun Sm2Asn1DerToRawC1C3C2WithLimits(der: Slice[U8], limits: asn1.Asn1Limits) -> Result[List[U8],TlcpError]` — Strictly decodes a GM/T 0009-2012 ASN.1 DER `SM2Cipher` into raw uncompressed `C1C3C2` bytes
+- `pub fun Sm2Asn1DerToRawC1C3C2(der: Slice[U8]) -> Result[List[U8],TlcpError]` — Strictly decodes a GM/T 0009-2012 ASN.1 DER `SM2Cipher` using default `asn1.Asn1Limits`.
+- `pub fun BuildSm2SpkiDer(pubKey: gm.Sm2PublicKey) -> Result[List[U8],TlcpError]` — Builds a DER-encoded X.509 `SubjectPublicKeyInfo` for an SM2 public key (`id-ecPublicKey` + `OID_SM2`).
+- `pub fun Sm2KeyFromX509(summary: asn1.X509Summary) -> Result[gm.Sm2PublicKey,TlcpError]` — Extracts and validates an SM2 public key from a parsed `asn1.X509Summary`.
+- `pub struct TlcpStream { /* private fields */ }` — An established GM/T 0024-2014 TLCP 1.1 encrypted connection over `std.net.TcpStream`.
+- `pub fun TlcpStream.Suite(self) -> TlcpSuite` — Returns the negotiated TLCP 1.1 cipher suite (`EccSm4GcmSm3` or `EccSm4CbcSm3`).
+- `pub fun TlcpStream.PeerSignCert(self) -> Option[asn1.X509Summary]` — Returns the peer's signing X.509 certificate summary, if authenticated.
+- `pub fun TlcpStream.PeerEncCert(self) -> Option[asn1.X509Summary]` — Returns the peer's encryption X.509 certificate summary, if authenticated.
+- `pub fun TlcpStream.IsMutualAuth(self) -> Bool` — Returns true if mutual dual-certificate authentication (mTLS) was completed.
+- `pub fun TlcpStream.SetReadTimeout(var self, timeout: time.Duration)` — Sets the receive timeout for subsequent reads (`Duration.Zero()` or negative disables it).
+- `pub fun TlcpStream.SetWriteTimeout(var self, timeout: time.Duration)` — Sets the send timeout for subsequent writes (`Duration.Zero()` or negative disables it).
+- `pub fun TlcpStream.Read(var self, maxBytes: I64) -> Result[List[U8],TlcpError]` — Reads up to `maxBytes` of decrypted application data (returns empty list on clean `close_notify` EOF).
+- `pub fun TlcpStream.WriteAll(var self, data: Slice[U8]) -> Result[Unit,TlcpError]` — Encrypts and writes all bytes of `data`, fragmenting payloads larger than `maxRecordPlaintextBytes` (`16 KiB`).
+- `pub fun TlcpStream.WriteString(var self, s: String) -> Result[Unit,TlcpError]` — Encrypts and writes all UTF-8 bytes of `s`.
+- `pub fun TlcpStream.Close(var self)` — Sends an encrypted TLCP `close_notify` alert and closes the underlying TCP stream (idempotent).
+- `pub struct TlcpClient {}` — TLCP 1.1 client entry points.
+- `pub fun TlcpClient.Connect(host: String, port: I64, cfg: TlcpClientConfig) -> Result[TlcpStream,TlcpError]` — Connects to `host:port` over TCP and completes a GM/T 0024-2014 TLCP 1.1 handshake.
+- `pub fun TlcpClient.Handshake(tcp: net.TcpStream, serverName: String, cfg: TlcpClientConfig) -> Result[TlcpStream,TlcpError]` — Performs a TLCP 1.1 client handshake over an already-connected `std.net.TcpStream`.
+- `pub struct TlcpServer {}` — TLCP 1.1 server entry points.
+- `pub fun TlcpServer.Accept(tcp: net.TcpStream, srvCfg: TlcpServerConfig) -> Result[TlcpStream,TlcpError]` — Performs a TLCP 1.1 server handshake over an accepted `std.net.TcpStream`.
+- `pub const TLCP_VERSION: U16` — GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
+- `pub const TLCP_VERSION_MAJOR: U8` — GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
+- `pub const TLCP_VERSION_MINOR: U8` — GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
+- `pub const SUITE_ECC_SM4_CBC_SM3: U16` — GM/T 0024-2014 / GB/T 38636-2020 cipher suite codes.
+- `pub const SUITE_ECC_SM4_GCM_SM3: U16` — GM/T 0024-2014 / GB/T 38636-2020 cipher suite codes.
+- `pub const CONTENT_CHANGE_CIPHER_SPEC: U8`
+- `pub const CONTENT_ALERT: U8`
+- `pub const CONTENT_HANDSHAKE: U8`
+- `pub const CONTENT_APPLICATION_DATA: U8`
+- `pub const HS_CLIENT_HELLO: U8`
+- `pub const HS_SERVER_HELLO: U8`
+- `pub const HS_CERTIFICATE: U8`
+- `pub const HS_SERVER_KEY_EXCHANGE: U8`
+- `pub const HS_CERTIFICATE_REQUEST: U8`
+- `pub const HS_SERVER_HELLO_DONE: U8`
+- `pub const HS_CERTIFICATE_VERIFY: U8`
+- `pub const HS_CLIENT_KEY_EXCHANGE: U8`
+- `pub const HS_FINISHED: U8`
+- `pub const ALERT_WARNING: U8`
+- `pub const ALERT_FATAL: U8`
+- `pub const ALERT_CLOSE_NOTIFY: U8`
+- `pub const ALERT_UNEXPECTED_MESSAGE: U8`
+- `pub const ALERT_BAD_RECORD_MAC: U8`
+- `pub const ALERT_RECORD_OVERFLOW: U8`
+- `pub const ALERT_HANDSHAKE_FAILURE: U8`
+- `pub const ALERT_BAD_CERTIFICATE: U8`
+- `pub const ALERT_CERTIFICATE_EXPIRED: U8`
+- `pub const ALERT_UNKNOWN_CA: U8`
+- `pub const ALERT_DECODE_ERROR: U8`
+- `pub const ALERT_DECRYPT_ERROR: U8`
+- `pub const ALERT_PROTOCOL_VERSION: U8`
+- `pub const MAX_TLCP_PLAINTEXT_LEN: I64` — Maximum plaintext record payload per GM/T 0024-2014 (`16 KiB`).
+- `pub const MAX_TLCP_CIPHERTEXT_LEN: I64` — Maximum ciphertext record payload (`16 KiB + 2 KiB` overhead).
+- `pub enum TlcpSuite { EccSm4GcmSm3 EccSm4CbcSm3 }` — Supported GM/T 0024-2014 TLCP 1.1 cipher suites.
+- `pub fun TlcpSuite.Code(self) -> U16` — Returns the 16-bit wire cipher suite identifier (`0xE053` or `0xE013`).
+- `pub fun TlcpSuite.FromCode(code: U16) -> Option[TlcpSuite]` — Maps a 16-bit wire cipher suite code to `TlcpSuite`, or `.None` if unsupported.
+- `pub fun TlcpSuite.Name(self) -> String` — Returns the canonical GM/T 0024 suite name.
+- `pub fun TlcpSuite.Eq(self, other: TlcpSuite) -> Bool` — Returns true when both cipher suites are equal.
+- `pub fun TlcpSuite.ToString(self) -> String` — Formats the cipher suite name.
+- `pub struct TlcpLimits { pub maxRecordPlaintextBytes: I64 pub maxRecordCiphertextBytes: I64 pub maxHandshakeMessageBytes: I64 pub maxCertChainLen: I64 pub maxCertDerBytes: I64 pub maxQueuedBytes: I64 }` — Hard pre-allocation and protocol framing budgets for untrusted TLCP peers.
+- `pub fun TlcpLimits.Default() -> TlcpLimits` — Returns default strict TLCP framing budgets.
+- `pub fun TlcpLimits.Validate(self) -> Result[Unit,TlcpError]` — Validates that all configured limits are positive and within protocol bounds.
+- `pub struct TlcpClientConfig { pub serverName: String pub rootCas: List[List[U8]] pub suites: List[TlcpSuite] pub clientSignCertDer: List[U8] pub clientSignKey: List[U8] pub clientEncCertDer: List[U8] pub clientEncKey: List[U8] pub insecureSkipVerify: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub limits: TlcpLimits }` — Configuration for a TLCP 1.1 client connection.
+- `pub fun TlcpClientConfig.Default() -> TlcpClientConfig` — Returns a default TLCP client configuration.
+- `pub struct TlcpServerConfig { pub signCertDer: List[U8] pub signKey: List[U8] pub encCertDer: List[U8] pub encKey: List[U8] pub extraCertsDer: List[List[U8]] pub suites: List[TlcpSuite] pub requireClientAuth: Bool pub clientCas: List[List[U8]] pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub limits: TlcpLimits }` — Configuration for a TLCP 1.1 server listener/acceptor.
+- `pub fun TlcpServerConfig.Default() -> TlcpServerConfig` — Returns a default TLCP server configuration.
+

@@ -1,0 +1,6 @@
+import tlcp
+
+pub fun Main() -> I64 {
+	Println("tlcp version=" + tlcp.TLCP_VERSION_MAJOR.ToString() + "." + tlcp.TLCP_VERSION_MINOR.ToString())
+	0
+}
