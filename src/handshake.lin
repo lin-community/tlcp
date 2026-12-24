@@ -355,7 +355,7 @@ def TlcpClientHandshake {
 			let cliVerified = try VerifyDualCertChainAt(clientCerts, emptyCas, "", self.nowSec, true, self.cfg.limits)
 			let signPriv = match gm.Sm2PrivateKey.FromBytesWithPublicKey(self.cfg.clientSignKey, cliVerified.signPubKey) {
 				.Ok(k) => k
-				.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid client signing private key: " + e))
+				.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid client signing private key: " + e.ToString()))
 			}
 			clientSignPrivOpt = .Some(signPriv)
 			let certMsg = BuildCertificateMessage(clientCerts)

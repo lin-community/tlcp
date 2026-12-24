@@ -285,7 +285,7 @@ pub fun BuildServerKeyExchange(signKey: gm.Sm2PrivateKey, clientRandom: Slice[U8
 	let params = BuildServerKeyExchangeParams(clientRandom, serverRandom, serverEncCertDer)
 	let sig = match gm.Sm2Sign(signKey, gm.Sm2DefaultUserId(), params) {
 		.Ok(s) => s
-		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: ServerKeyExchange sign failed: " + e))
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: ServerKeyExchange sign failed: " + e.ToString()))
 	}
 	let sigDer = sig.ToDerBytes()
 	let body = List[U8].WithCapacity(2 + sigDer.Len())
@@ -352,7 +352,7 @@ pub fun BuildClientKeyExchange(serverEncPubKey: gm.Sm2PublicKey, preMasterSecret
 	}
 	let rawC1C3C2 = match gm.Sm2Encrypt(serverEncPubKey, SliceToList(preMasterSecret), .C1C3C2) {
 		.Ok(ct) => ct
-		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM2 encrypt PMS failed: " + e))
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM2 encrypt PMS failed: " + e.ToString()))
 	}
 	let cipherDer = try Sm2RawC1C3C2ToAsn1Der(rawC1C3C2.AsSlice())
 	let body = List[U8].WithCapacity(2 + cipherDer.Len())
@@ -393,7 +393,7 @@ pub fun BuildCertificateVerify(clientSignKey: gm.Sm2PrivateKey, transcriptHash: 
 	}
 	let sig = match gm.Sm2Sign(clientSignKey, gm.Sm2DefaultUserId(), SliceToList(transcriptHash)) {
 		.Ok(s) => s
-		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: CertificateVerify sign failed: " + e))
+		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: CertificateVerify sign failed: " + e.ToString()))
 	}
 	let sigDer = sig.ToDerBytes()
 	let body = List[U8].WithCapacity(2 + sigDer.Len())

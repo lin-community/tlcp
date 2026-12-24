@@ -250,7 +250,7 @@ fun TestSm2CipherDerRoundTrip(t: ^testing.Test) {
 
 	let rawCt = match gm.Sm2Encrypt(encKey.PublicKey(), pms, .C1C3C2) {
 		.Ok(ct) => ct
-		.Err(e) => panic ("Sm2Encrypt: " + e)
+		.Err(e) => panic ("Sm2Encrypt: " + e.ToString())
 	}
 	let der = match Sm2RawC1C3C2ToAsn1Der(rawCt.AsSlice()) {
 		.Ok(d) => d
@@ -284,7 +284,7 @@ fun TestSm2CipherDerRoundTrip(t: ^testing.Test) {
 
 	let decrypted = match gm.Sm2Decrypt(encKey, roundTripRaw, .C1C3C2) {
 		.Ok(pt) => pt
-		.Err(e) => panic ("Sm2Decrypt: " + e)
+		.Err(e) => panic ("Sm2Decrypt: " + e.ToString())
 	}
 	t.Assert(gm.ConstantTimeEqual(pms, decrypted), "decrypted PMS must match original")
 

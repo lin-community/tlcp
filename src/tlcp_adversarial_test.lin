@@ -229,7 +229,7 @@ fun TestTamperedHandshakeMessages(t: ^testing.Test) {
 	// 3. PMS version rollback (0x0303 inside ClientKeyExchange) -> Downgrade.
 	let srvEncPriv = match gm.Sm2PrivateKey.FromBytes(pki.srvEncKey) {
 		.Ok(k) => k
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let badPms = ZeroBytes(48)
 	badPms.Set(0, 0x03u8)

@@ -142,7 +142,7 @@ def TlcpRecordCipher {
 		}
 		let sm4 = match gm.Sm4Cipher.New(encKey) {
 			.Ok(c) => c
-			.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e))
+			.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
 		}
 		.Ok(TlcpRecordCipher{
 			suite: suite
@@ -241,7 +241,7 @@ def TlcpRecordCipher {
 		let aad = self.BuildRecordAad(contentType, plaintext.Len())
 		let ctTag = match gm.Sm4GcmSeal(self.encKey, nonce, SliceToList(plaintext), aad) {
 			.Ok(v) => v
-			.Err(e) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: SM4-GCM seal failed: " + e))
+			.Err(e) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: SM4-GCM seal failed: " + e.ToString()))
 		}
 		let frag = List[U8].WithCapacity(8 + ctTag.Len())
 		AppendSlice(frag, explicitNonce.AsSlice())
@@ -313,7 +313,7 @@ def TlcpRecordCipher {
 			}
 			match self.sm4.EncryptBlockInto(frag, 16 + off, xored, 0) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e))
+				.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e.ToString()))
 			}
 			off += 16
 		}

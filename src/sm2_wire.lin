@@ -151,6 +151,6 @@ pub fun Sm2KeyFromX509(summary: asn1.X509Summary) -> gm.Sm2PublicKey ! TlcpError
 	}
 	match gm.Sm2PublicKey.FromBytes(summary.publicKeyBytes) {
 		.Ok(pk) => .Ok(pk)
-		.Err(e) => .Err(TlcpError.New(.BadCert, "tlcp: invalid SM2 public key in certificate: " + e))
+		.Err(e) => .Err(TlcpError.New(.BadCert, "tlcp: invalid SM2 public key in certificate: " + e.ToString()))
 	}
 }

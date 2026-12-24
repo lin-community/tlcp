@@ -26,7 +26,7 @@ fun MakeDeterministicSm2Key(seedByte: U8) -> gm.Sm2PrivateKey {
 	raw.Push(seedByte | 1u8)
 	match gm.Sm2PrivateKey.FromBytes(raw) {
 		.Ok(k) => k
-		.Err(e) => panic ("test key: " + e)
+		.Err(e) => panic ("test key: " + e.ToString())
 	}
 }
 
@@ -40,7 +40,7 @@ fun IssueSm2Cert(subjectCn: String, issuerCn: String, serialByte: U8, notBefore:
 		let tbsList = SliceToList(tbs)
 		match gm.Sm2Sign(issuerPriv, gm.Sm2DefaultUserId(), tbsList) {
 			.Ok(sig) => .Ok(sig.ToDerBytes())
-			.Err(e) => .Err(e)
+			.Err(e) => .Err(e.ToString())
 		}
 	}) {
 		.Ok(der) => der

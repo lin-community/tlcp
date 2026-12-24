@@ -58,11 +58,11 @@ def TlcpServerHandshake {
 
 		let signPriv = match gm.Sm2PrivateKey.FromBytesWithPublicKey(cfg.signKey, srvVerified.signPubKey) {
 			.Ok(k) => k
-			.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid server signing private key: " + e))
+			.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid server signing private key: " + e.ToString()))
 		}
 		let encPriv = match gm.Sm2PrivateKey.FromBytesWithPublicKey(cfg.encKey, srvVerified.encPubKey) {
 			.Ok(k) => k
-			.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid server encryption private key: " + e))
+			.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid server encryption private key: " + e.ToString()))
 		}
 		let empty1: List[U8] = []
 		let empty2: List[U8] = []
