@@ -48,10 +48,8 @@ fun DecodeSm2Coord32(rawInt: List[U8]) -> List[U8] ! TlcpError {
 		out.Push(0u8)
 		pad -= 1
 	}
-	var i = start
-	for i < n {
-		out.Push(rawInt[i])
-		i += 1
+	if start < n {
+		out.AppendSlice(rawInt.AsSlice()[start..n])
 	}
 	.Ok(out)
 }

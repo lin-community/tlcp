@@ -4,6 +4,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import asn1
+import core.mem
 import std.io
 import std.net
 import std.time
@@ -138,9 +139,17 @@ def TlcpStream {
 			return
 		}
 		if self.wireOff >= 4096 {
-			let rem = CopyRange(self.wireBuf, self.wireOff, self.wireBuf.Len())
-			self.wireBuf.Clear()
-			AppendSlice(self.wireBuf, rem.AsSlice())
+			let rem = self.wireBuf.Len() - self.wireOff
+			let buf = self.wireBuf
+			fixed (buf) {
+				// SAFETY: `0 < self.wireOff < buf.Len()` and `rem = buf.Len() - self.wireOff`;
+				// `mem.Move` handles overlapping shift `[wireOff..wireOff+rem) -> [0..rem)`.
+				unsafe {
+					let p = buf.AsPtr()
+					mem.Move(p, p + self.wireOff, rem)
+					buf.SetLen(rem)
+				}
+			}
 			self.wireOff = 0
 		}
 	}

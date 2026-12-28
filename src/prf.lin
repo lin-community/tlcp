@@ -14,6 +14,55 @@ pub struct TlcpKeyMaterial {
 	pub serverWriteIv: List[U8]
 }
 
+/// Precomputed RFC 2104 HMAC-SM3 inner/outer hasher states to avoid re-hashing the key block.
+struct HmacSm3State {
+	inner: gm.Sm3Hasher
+	outer: gm.Sm3Hasher
+}
+
+def HmacSm3State {
+	fun New(key: Slice[U8]) -> HmacSm3State {
+		let kBytes = if key.Len() > 64 {
+			gm.Sm3Sum(SliceToList(key))
+		} else {
+			SliceToList(key)
+		}
+		let ipad = List[U8].WithCapacity(64)
+		let opad = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			let kb = if i < kBytes.Len() { kBytes[i] } else { 0u8 }
+			ipad.Push(kb ^ 0x36u8)
+			opad.Push(kb ^ 0x5Cu8)
+			i += 1
+		}
+		var inner = gm.Sm3Hasher.New()
+		inner.Write(ipad)
+		var outer = gm.Sm3Hasher.New()
+		outer.Write(opad)
+		HmacSm3State{ inner: inner; outer: outer }
+	}
+
+	fun SumOne(self, data: List[U8]) -> List[U8] {
+		var ih = self.inner.Clone()
+		ih.Write(data)
+		let d = ih.Finalize()
+		var oh = self.outer.Clone()
+		oh.Write(d)
+		oh.Finalize()
+	}
+
+	fun SumTwo(self, first: List[U8], second: List[U8]) -> List[U8] {
+		var ih = self.inner.Clone()
+		ih.Write(first)
+		ih.Write(second)
+		let d = ih.Finalize()
+		var oh = self.outer.Clone()
+		oh.Write(d)
+		oh.Finalize()
+	}
+}
+
 /// Computes the GM/T 0024-2014 `P_SM3(secret, label || seed)` PRF expansion to `outLen` bytes.
 pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -> List[U8] ! TlcpError {
 	if outLen < 0 || outLen > MAX_PRF_OUTPUT_LEN {
@@ -24,32 +73,24 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 		return .Ok(out)
 	}
 
-	let secretList = SliceToList(secret)
+	let hmacState = HmacSm3State.New(secret)
 	let labelBytes = label.Bytes()
 	let fullSeed = List[U8].WithCapacity(labelBytes.Len() + seed.Len())
 	AppendSlice(fullSeed, labelBytes)
 	AppendSlice(fullSeed, seed)
 
-	var a = gm.HmacSm3(secretList, fullSeed)
-	let hmacInput = List[U8].WithCapacity(32 + fullSeed.Len())
+	var a = hmacState.SumOne(fullSeed)
 	for out.Len() < outLen {
-		hmacInput.Clear()
-		AppendSlice(hmacInput, a.AsSlice())
-		AppendSlice(hmacInput, fullSeed.AsSlice())
-		let block = gm.HmacSm3(secretList, hmacInput)
+		let block = hmacState.SumTwo(a, fullSeed)
 		let remain = outLen - out.Len()
 		let take = if remain < block.Len() {
 			remain
 		} else {
 			block.Len()
 		}
-		var i: I64 = 0
-		for i < take {
-			out.Push(block[i])
-			i += 1
-		}
+		out.AppendSlice(block.AsSlice()[0..take])
 		if out.Len() < outLen {
-			a = gm.HmacSm3(secretList, a)
+			a = hmacState.SumOne(a)
 		}
 	}
 	.Ok(out)

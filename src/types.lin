@@ -1,5 +1,7 @@
 //! Protocol constants, cipher suites, limits, configuration types, and byte helpers.
 
+import core.mem
+
 /// GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
 pub const TLCP_VERSION: U16 = 0x0101u16
 pub const TLCP_VERSION_MAJOR: U8 = 0x01u8
@@ -177,28 +179,26 @@ def TlcpServerConfig {
 // ===== Internal Byte Helpers =====
 
 fun AppendSlice(dst: List[U8], src: Slice[U8]) {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(src[i])
-		i += 1
+	if src.Len() > 0 {
+		dst.AppendSlice(src)
 	}
 }
 
 fun SliceToList(src: Slice[U8]) -> List[U8] {
 	let out = List[U8].WithCapacity(src.Len())
-	AppendSlice(out, src)
+	if src.Len() > 0 {
+		out.AppendSlice(src)
+	}
 	out
 }
 
 fun CopyRange(src: List[U8], start: I64, end: I64) -> List[U8] {
 	let len = end - start
-	let out = List[U8].WithCapacity(len)
-	var i = start
-	for i < end {
-		out.Push(src[i])
-		i += 1
+	if len <= 0 {
+		return []
 	}
+	let out = List[U8].WithCapacity(len)
+	out.AppendSlice(src.AsSlice()[start..end])
 	out
 }
 
@@ -233,11 +233,17 @@ fun PushBeU64(dst: List[U8], v: U64) {
 }
 
 fun ZeroBytes(n: I64) -> List[U8] {
+	if n <= 0 {
+		return []
+	}
 	let out = List[U8].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		out.Push(0u8)
-		i += 1
+	fixed (out) {
+		// SAFETY: `out` has capacity >= `n` and is pinned by `fixed`; zero-filling `[0..n)`
+		// initializes all `n` bytes before setting length to `n`.
+		unsafe {
+			mem.Zero(out.AsPtr(), n)
+			out.SetLen(n)
+		}
 	}
 	out
 }
