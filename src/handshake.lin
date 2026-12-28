@@ -24,16 +24,24 @@ struct HandshakeMessage {
 	raw: List[U8]
 }
 
-fun TakeNextHandshakeMessage(hsBuf: List[U8], hsOffBox: List[I64], limits: TlcpLimits) -> ?HandshakeMessage ! TlcpError {
+fun TakeNextHandshakeMessage(
+	hsBuf: List[U8],
+	hsOffBox: List[I64],
+	limits: TlcpLimits,
+) -> ?HandshakeMessage ! TlcpError {
 	let off = hsOffBox[0]
 	let avail = hsBuf.Len() - off
-	if avail < 4 { return .Ok(.None) }
+	if avail < 4 {
+		return .Ok(.None)
+	}
 	let msgType = hsBuf[off]
 	let bodyLen = ReadBeU24(hsBuf.AsSlice(), off + 1)
 	if bodyLen > limits.maxHandshakeMessageBytes {
 		return .Err(TlcpError.New(.LimitExceeded, "tlcp: handshake message exceeds maxHandshakeMessageBytes"))
 	}
-	if avail < 4 + bodyLen { return .Ok(.None) }
+	if avail < 4 + bodyLen {
+		return .Ok(.None)
+	}
 	let raw = CopyRange(hsBuf, off, off + 4 + bodyLen)
 	let body = CopyRange(hsBuf, off + 4, off + 4 + bodyLen)
 	let nextOff = off + 4 + bodyLen
@@ -48,7 +56,9 @@ fun TakeNextHandshakeMessage(hsBuf: List[U8], hsOffBox: List[I64], limits: TlcpL
 
 fun CompactWireBuffer(buf: List[U8], offBox: List[I64]) {
 	let off = offBox[0]
-	if off == 0 { return }
+	if off == 0 {
+		return
+	}
 	if off >= buf.Len() {
 		buf.Clear()
 		offBox.Set(0, 0)
@@ -63,7 +73,7 @@ fun CompactWireBuffer(buf: List[U8], offBox: List[I64]) {
 }
 
 fun GenerateRandomBytes(n: I64) -> List[U8] ! TlcpError {
-	match rand.RandomBytes(n) {
+	match rand.Bytes(n) {
 		.Ok(bs) => .Ok(bs)
 		.Err(_) => .Err(TlcpError.New(.Protocol, "tlcp: OS CSPRNG failed"))
 	}
@@ -72,7 +82,9 @@ fun GenerateRandomBytes(n: I64) -> List[U8] ! TlcpError {
 fun SuiteOffered(offered: List[TlcpSuite], target: TlcpSuite) -> Bool {
 	var i: I64 = 0
 	for i < offered.Len() {
-		if offered[i].Code() == target.Code() { return true }
+		if offered[i].Code() == target.Code() {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -81,7 +93,9 @@ fun SuiteOffered(offered: List[TlcpSuite], target: TlcpSuite) -> Bool {
 fun ListContainsU16(xs: List[U16], target: U16) -> Bool {
 	var i: I64 = 0
 	for i < xs.Len() {
-		if xs[i] == target { return true }
+		if xs[i] == target {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -131,7 +145,11 @@ def TlcpClientHandshake {
 		if cfg.suites.Len() == 0 {
 			return .Err(TlcpError.New(.Handshake, "tlcp: client config must enable at least one cipher suite"))
 		}
-		let effName = if serverName.Len() > 0 { serverName } else { cfg.serverName }
+		let effName = if serverName.Len() > 0 {
+			serverName
+		} else {
+			cfg.serverName
+		}
 		let empty: List[U8] = []
 		let empty2: List[U8] = []
 		let empty3: List[U8] = []
@@ -200,7 +218,9 @@ def TlcpClientHandshake {
 		let outgoing: List[U8] = []
 		for self.state != CLI_DONE {
 			let step = try TryParseRecord(self.wireBuf.AsSlice(), self.wireOff[0], self.cfg.limits)
-			if !step.hasRecord { break }
+			if !step.hasRecord {
+				break
+			}
 			self.wireOff.Set(0, self.wireOff[0] + step.consumed)
 			CompactWireBuffer(self.wireBuf, self.wireOff)
 
@@ -281,7 +301,14 @@ def TlcpClientHandshake {
 				return .Err(TlcpError.New(.Protocol, "tlcp: expected server Certificate"))
 			}
 			let certs = try ParseCertificateMessage(msg.body.AsSlice(), self.cfg.limits)
-			let verified = try VerifyDualCertChainAt(certs, self.cfg.rootCas, self.serverName, self.nowSec, self.cfg.insecureSkipVerify, self.cfg.limits)
+			let verified = try VerifyDualCertChainAt(
+				certs,
+				self.cfg.rootCas,
+				self.serverName,
+				self.nowSec,
+				self.cfg.insecureSkipVerify,
+				self.cfg.limits,
+			)
 			self.peerSignCert = .Some(verified.signCert)
 			self.peerEncCert = .Some(verified.encCert)
 			self.serverSignPub = .Some(verified.signPubKey)
@@ -299,7 +326,13 @@ def TlcpClientHandshake {
 				.Some(pk) => pk
 				.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing server signing key"))
 			}
-			try VerifyServerKeyExchange(msg.body.AsSlice(), signPub, self.clientRandom.AsSlice(), self.serverRandom.AsSlice(), self.serverEncCertDer.AsSlice())
+			try VerifyServerKeyExchange(
+				msg.body.AsSlice(),
+				signPub,
+				self.clientRandom.AsSlice(),
+				self.serverRandom.AsSlice(),
+				self.serverEncCertDer.AsSlice(),
+			)
 			self.transcript.Write(msg.raw)
 			self.state = CLI_WAIT_DONE
 			return .Ok(emptyOut)
@@ -347,10 +380,13 @@ def TlcpClientHandshake {
 		var clientSignPrivOpt: ?gm.Sm2PrivateKey = .None
 
 		if self.certRequested {
-			if self.cfg.clientSignCertDer.Len() == 0 || self.cfg.clientEncCertDer.Len() == 0 || self.cfg.clientSignKey.Len() != 32 {
+			if self.cfg.clientSignCertDer.Len() == 0 || self.cfg.clientEncCertDer.Len() == 0 ||
+					self.cfg.clientSignKey.Len() != 32 {
 				return .Err(TlcpError.New(.BadCert, "tlcp: server requested mTLS client dual certificates"))
 			}
-			let clientCerts: List[List[U8]] = [self.cfg.clientSignCertDer, self.cfg.clientEncCertDer]
+			let clientCerts: List[List[U8]] = [
+				self.cfg.clientSignCertDer, self.cfg.clientEncCertDer,
+			]
 			let emptyCas: List[List[U8]] = []
 			let cliVerified = try VerifyDualCertChainAt(clientCerts, emptyCas, "", self.nowSec, true, self.cfg.limits)
 			let signPriv = match gm.Sm2PrivateKey.FromBytesWithPublicKey(self.cfg.clientSignKey, cliVerified.signPubKey) {
@@ -394,8 +430,20 @@ def TlcpClientHandshake {
 		let ms = try DeriveMasterSecret(pms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
 		self.masterSecret = ms
 		let km = try DeriveKeyMaterial(self.suite, ms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
-		var writeCipher = try TlcpRecordCipher.New(self.suite, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, self.cfg.limits)
-		let readCipher = try TlcpRecordCipher.New(self.suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, self.cfg.limits)
+		var writeCipher = try TlcpRecordCipher.New(
+			self.suite,
+			km.clientWriteKey,
+			km.clientMacKey,
+			km.clientWriteIv,
+			self.cfg.limits,
+		)
+		let readCipher = try TlcpRecordCipher.New(
+			self.suite,
+			km.serverWriteKey,
+			km.serverMacKey,
+			km.serverWriteIv,
+			self.cfg.limits,
+		)
 
 		let ccsPayload: List[U8] = [1u8]
 		let ccsRec = try EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, ccsPayload.AsSlice())

@@ -20,7 +20,9 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 		return .Err(TlcpError.New(.LimitExceeded, "tlcp: PRF output length out of bounds"))
 	}
 	let out = List[U8].WithCapacity(outLen)
-	if outLen == 0 { return .Ok(out) }
+	if outLen == 0 {
+		return .Ok(out)
+	}
 
 	let secretList = SliceToList(secret)
 	let labelBytes = label.Bytes()
@@ -36,7 +38,11 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 		AppendSlice(hmacInput, fullSeed.AsSlice())
 		let block = gm.HmacSm3(secretList, hmacInput)
 		let remain = outLen - out.Len()
-		let take = if remain < block.Len() { remain } else { block.Len() }
+		let take = if remain < block.Len() {
+			remain
+		} else {
+			block.Len()
+		}
 		var i: I64 = 0
 		for i < take {
 			out.Push(block[i])
@@ -50,7 +56,11 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 }
 
 /// Derives the 48-byte TLCP `master_secret` from `preMasterSecret`, `clientRandom`, and `serverRandom`.
-pub fun DeriveMasterSecret(preMasterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> List[U8] ! TlcpError {
+pub fun DeriveMasterSecret(
+	preMasterSecret: Slice[U8],
+	clientRandom: Slice[U8],
+	serverRandom: Slice[U8],
+) -> List[U8] ! TlcpError {
 	if preMasterSecret.Len() != 48 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: pre_master_secret must be 48 bytes"))
 	}
@@ -64,7 +74,12 @@ pub fun DeriveMasterSecret(preMasterSecret: Slice[U8], clientRandom: Slice[U8], 
 }
 
 /// Derives client/server write MAC keys, SM4 keys, and IVs from `masterSecret` (GM/T 0024-2014 §6.3.3).
-pub fun DeriveKeyMaterial(suite: TlcpSuite, masterSecret: Slice[U8], clientRandom: Slice[U8], serverRandom: Slice[U8]) -> TlcpKeyMaterial ! TlcpError {
+pub fun DeriveKeyMaterial(
+	suite: TlcpSuite,
+	masterSecret: Slice[U8],
+	clientRandom: Slice[U8],
+	serverRandom: Slice[U8],
+) -> TlcpKeyMaterial ! TlcpError {
 	if masterSecret.Len() != 48 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: master_secret must be 48 bytes"))
 	}
@@ -114,6 +129,10 @@ pub fun ComputeVerifyData(masterSecret: Slice[U8], isClient: Bool, transcriptHas
 	if transcriptHash.Len() != 32 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: SM3 transcript hash must be 32 bytes"))
 	}
-	let label = if isClient { "client finished" } else { "server finished" }
+	let label = if isClient {
+		"client finished"
+	} else {
+		"server finished"
+	}
 	Sm3Prf(masterSecret, label, transcriptHash, 12)
 }

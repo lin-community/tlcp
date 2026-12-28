@@ -59,7 +59,7 @@ fun BenchTlcpHandshakeLoopback(b: ^testing.Bench) {
 	}
 
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		match TlcpClient.Connect("127.0.0.1", port, cliCfg) {
 			.Ok(s) => {
 				var st = s
@@ -70,7 +70,7 @@ fun BenchTlcpHandshakeLoopback(b: ^testing.Bench) {
 			}
 			.Err(e) => panic ("bench handshake: " + e.ToString())
 		}
-	})
+	}
 	listener.Close()
 	_ = <-stopCh ?? true
 	_ = acceptHandle.Join()
@@ -109,18 +109,22 @@ fun BenchRecordSm4Gcm16KB(b: ^testing.Bench) {
 	iv4.Set(0, 0x01u8)
 	iv4.Set(3, 0x04u8)
 	let limits = TlcpLimits.Default()
-	let encBox = [match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
-		.Ok(c) => c
-		.Err(e) => panic e.ToString()
-	}]
-	let decBox = [match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
-		.Ok(c) => c
-		.Err(e) => panic e.ToString()
-	}]
+	let encBox = [
+		match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+	]
+	let decBox = [
+		match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+	]
 	b.SetBytes(16384)
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % 4
 		idx.Set(0, idx[0] + 1)
 		var enc = encBox[0]
@@ -138,7 +142,7 @@ fun BenchRecordSm4Gcm16KB(b: ^testing.Bench) {
 		let v = pt.Len() + pt[0] as I64
 		sink.Set(0, sink[0] + v)
 		b.Keep(v)
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench BenchRecordSm4Gcm16KB sink not consumed"
@@ -163,18 +167,22 @@ fun BenchRecordSm4Cbc16KB(b: ^testing.Bench) {
 		i += 1
 	}
 	let limits = TlcpLimits.Default()
-	let encBox = [match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
-		.Ok(c) => c
-		.Err(e) => panic e.ToString()
-	}]
-	let decBox = [match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
-		.Ok(c) => c
-		.Err(e) => panic e.ToString()
-	}]
+	let encBox = [
+		match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+	]
+	let decBox = [
+		match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+	]
 	b.SetBytes(16384)
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % 4
 		idx.Set(0, idx[0] + 1)
 		var enc = encBox[0]
@@ -192,7 +200,7 @@ fun BenchRecordSm4Cbc16KB(b: ^testing.Bench) {
 		let v = pt.Len() + pt[0] as I64
 		sink.Set(0, sink[0] + v)
 		b.Keep(v)
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench BenchRecordSm4Cbc16KB sink not consumed"
@@ -216,7 +224,7 @@ fun BenchSm3Prf(b: ^testing.Bench) {
 	b.SetBytes(128)
 	let idx: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let pos = idx[0] % 4
 		idx.Set(0, idx[0] + 1)
 		match Sm3Prf(secrets[pos].AsSlice(), "key expansion", seeds[pos].AsSlice(), 128) {
@@ -227,7 +235,7 @@ fun BenchSm3Prf(b: ^testing.Bench) {
 			}
 			.Err(e) => panic e.ToString()
 		}
-	})
+	}
 	b.Keep(sink[0])
 	if sink[0] <= 0 {
 		panic "bench BenchSm3Prf sink not consumed"

@@ -29,7 +29,12 @@ pub struct ParsedServerHello {
 }
 
 /// Builds a GM/T 0024-2014 `ClientHello` handshake message (with optional SNI extension).
-pub fun BuildClientHello(clientRandom: Slice[U8], sessionId: Slice[U8], suites: List[TlcpSuite], serverName: String) -> List[U8] ! TlcpError {
+pub fun BuildClientHello(
+	clientRandom: Slice[U8],
+	sessionId: Slice[U8],
+	suites: List[TlcpSuite],
+	serverName: String,
+) -> List[U8] ! TlcpError {
 	if clientRandom.Len() != 32 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: client_random must be 32 bytes"))
 	}
@@ -271,7 +276,11 @@ pub fun ParseCertificateMessage(body: Slice[U8], limits: TlcpLimits) -> List[Lis
 
 /// Builds the GM/T 0024-2014 §6.4.5.2 ECC `ServerKeyExchange` signed parameters:
 /// `client_random(32) || server_random(32) || uint24(len(serverEncCertDer)) || serverEncCertDer`.
-pub fun BuildServerKeyExchangeParams(clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> List[U8] {
+pub fun BuildServerKeyExchangeParams(
+	clientRandom: Slice[U8],
+	serverRandom: Slice[U8],
+	serverEncCertDer: Slice[U8],
+) -> List[U8] {
 	let out = List[U8].WithCapacity(67 + serverEncCertDer.Len())
 	AppendSlice(out, clientRandom)
 	AppendSlice(out, serverRandom)
@@ -281,7 +290,12 @@ pub fun BuildServerKeyExchangeParams(clientRandom: Slice[U8], serverRandom: Slic
 }
 
 /// Builds a signed GM/T 0024-2014 ECC `ServerKeyExchange` message using `signKey` and `gm.Sm2DefaultUserId()`.
-pub fun BuildServerKeyExchange(signKey: gm.Sm2PrivateKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> List[U8] ! TlcpError {
+pub fun BuildServerKeyExchange(
+	signKey: gm.Sm2PrivateKey,
+	clientRandom: Slice[U8],
+	serverRandom: Slice[U8],
+	serverEncCertDer: Slice[U8],
+) -> List[U8] ! TlcpError {
 	let params = BuildServerKeyExchangeParams(clientRandom, serverRandom, serverEncCertDer)
 	let sig = match gm.Sm2Sign(signKey, gm.Sm2DefaultUserId(), params) {
 		.Ok(s) => s
@@ -295,7 +309,13 @@ pub fun BuildServerKeyExchange(signKey: gm.Sm2PrivateKey, clientRandom: Slice[U8
 }
 
 /// Parses and verifies a GM/T 0024-2014 ECC `ServerKeyExchange` message using `serverSignPubKey`.
-pub fun VerifyServerKeyExchange(body: Slice[U8], serverSignPubKey: gm.Sm2PublicKey, clientRandom: Slice[U8], serverRandom: Slice[U8], serverEncCertDer: Slice[U8]) -> Unit ! TlcpError {
+pub fun VerifyServerKeyExchange(
+	body: Slice[U8],
+	serverSignPubKey: gm.Sm2PublicKey,
+	clientRandom: Slice[U8],
+	serverRandom: Slice[U8],
+	serverEncCertDer: Slice[U8],
+) -> Unit ! TlcpError {
 	if body.Len() < 2 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: ServerKeyExchange too short"))
 	}
@@ -403,7 +423,11 @@ pub fun BuildCertificateVerify(clientSignKey: gm.Sm2PrivateKey, transcriptHash: 
 }
 
 /// Verifies a client `CertificateVerify` message against `clientSignPubKey` and `transcriptHash`.
-pub fun VerifyCertificateVerify(body: Slice[U8], clientSignPubKey: gm.Sm2PublicKey, transcriptHash: Slice[U8]) -> Unit ! TlcpError {
+pub fun VerifyCertificateVerify(
+	body: Slice[U8],
+	clientSignPubKey: gm.Sm2PublicKey,
+	transcriptHash: Slice[U8],
+) -> Unit ! TlcpError {
 	if body.Len() < 2 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: CertificateVerify too short"))
 	}

@@ -86,7 +86,11 @@ fun TestConcurrentLoopbackRace(t: ^testing.Test) {
 	for wi < workerCount {
 		let idx = wi
 		let useCbc = idx % 2 == 1
-		let cSuites: List[TlcpSuite] = if useCbc { [.EccSm4CbcSm3] } else { [.EccSm4GcmSm3] }
+		let cSuites: List[TlcpSuite] = if useCbc {
+			[.EccSm4CbcSm3]
+		} else {
+			[.EccSm4GcmSm3]
+		}
 		let cliCfg = TlcpClientConfig{
 			serverName: "tlcp.example.com"
 			rootCas: [pki.caCertDer]
@@ -309,7 +313,13 @@ fun TestSm2CipherDerRoundTrip(t: ^testing.Test) {
 }
 
 // Naive reference SM4-CBC decrypt/unpad/HMAC check for Differential Testing (Spec 21 anti-cheat #3).
-fun NaiveRefCbcDecrypt(encKey: List[U8], macKey: List[U8], seq: U64, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+fun NaiveRefCbcDecrypt(
+	encKey: List[U8],
+	macKey: List[U8],
+	seq: U64,
+	contentType: U8,
+	fragment: Slice[U8],
+) -> List[U8] ! TlcpError {
 	let sm4 = match gm.Sm4Cipher.New(encKey) {
 		.Ok(c) => c
 		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "ref"))
@@ -470,7 +480,13 @@ fun TestRecordSm4GcmAndCbcRoundTripAndDifferential(t: ^testing.Test) {
 	}
 }
 
-fun RunSansIoPair(cliCfg: TlcpClientConfig, srvCfg: TlcpServerConfig, serverName: String, nowSec: I64, chunkSize: I64) -> Bool ! TlcpError {
+fun RunSansIoPair(
+	cliCfg: TlcpClientConfig,
+	srvCfg: TlcpServerConfig,
+	serverName: String,
+	nowSec: I64,
+	chunkSize: I64,
+) -> Bool ! TlcpError {
 	var cli = try TlcpClientHandshake.NewAt(cliCfg, serverName, nowSec)
 	var srv = try TlcpServerHandshake.NewAt(srvCfg, nowSec)
 	var toSrv = try cli.Start()
@@ -481,7 +497,11 @@ fun RunSansIoPair(cliCfg: TlcpClientConfig, srvCfg: TlcpServerConfig, serverName
 			let nextToCli: List[U8] = []
 			var off: I64 = 0
 			for off < toSrv.Len() {
-				let end = if off + chunkSize < toSrv.Len() { off + chunkSize } else { toSrv.Len() }
+				let end = if off + chunkSize < toSrv.Len() {
+					off + chunkSize
+				} else {
+					toSrv.Len()
+				}
 				let out = try srv.Feed(toSrv.AsSlice()[off..end])
 				AppendSlice(nextToCli, out.AsSlice())
 				off = end
@@ -493,7 +513,11 @@ fun RunSansIoPair(cliCfg: TlcpClientConfig, srvCfg: TlcpServerConfig, serverName
 			let nextToSrv: List[U8] = []
 			var off: I64 = 0
 			for off < toCli.Len() {
-				let end = if off + chunkSize < toCli.Len() { off + chunkSize } else { toCli.Len() }
+				let end = if off + chunkSize < toCli.Len() {
+					off + chunkSize
+				} else {
+					toCli.Len()
+				}
 				let out = try cli.Feed(toCli.AsSlice()[off..end])
 				AppendSlice(nextToSrv, out.AsSlice())
 				off = end

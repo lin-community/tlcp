@@ -66,8 +66,12 @@ def TlcpSuite {
 
 	/// Maps a 16-bit wire cipher suite code to `TlcpSuite`, or `.None` if unsupported.
 	pub fun FromCode(code: U16) -> ?TlcpSuite {
-		if code == SUITE_ECC_SM4_GCM_SM3 { return .Some(.EccSm4GcmSm3) }
-		if code == SUITE_ECC_SM4_CBC_SM3 { return .Some(.EccSm4CbcSm3) }
+		if code == SUITE_ECC_SM4_GCM_SM3 {
+			return .Some(.EccSm4GcmSm3)
+		}
+		if code == SUITE_ECC_SM4_CBC_SM3 {
+			return .Some(.EccSm4CbcSm3)
+		}
 		.None
 	}
 
@@ -118,7 +122,8 @@ def TlcpLimits {
 		if self.maxRecordCiphertextBytes <= 0 || self.maxRecordCiphertextBytes > MAX_TLCP_CIPHERTEXT_LEN {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: invalid maxRecordCiphertextBytes"))
 		}
-		if self.maxHandshakeMessageBytes <= 0 || self.maxCertChainLen < 2 || self.maxCertDerBytes <= 0 || self.maxQueuedBytes <= 0 {
+		if self.maxHandshakeMessageBytes <= 0 || self.maxCertChainLen < 2 ||
+				self.maxCertDerBytes <= 0 || self.maxQueuedBytes <= 0 {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: invalid framing limit"))
 		}
 		.Ok(.())
@@ -198,32 +203,32 @@ fun CopyRange(src: List[U8], start: I64, end: I64) -> List[U8] {
 }
 
 fun ReadBeU16(buf: Slice[U8], off: I64) -> U16 {
-	buf[off] as U16 << 8 | buf[off + 1] as U16
+	((buf[off] as U16) << 8) | (buf[off + 1] as U16)
 }
 
 fun ReadBeU24(buf: Slice[U8], off: I64) -> I64 {
-	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+	((buf[off] as I64) << 16) | ((buf[off + 1] as I64) << 8) | (buf[off + 2] as I64)
 }
 
 fun PushBeU16(dst: List[U8], v: U16) {
-	dst.Push((v >> 8 & 0xFFu16) as U8)
+	dst.Push(((v >> 8) & 0xFFu16) as U8)
 	dst.Push((v & 0xFFu16) as U8)
 }
 
 fun PushBeU24(dst: List[U8], v: I64) {
-	dst.Push((v >> 16 & 0xFF) as U8)
-	dst.Push((v >> 8 & 0xFF) as U8)
+	dst.Push(((v >> 16) & 0xFF) as U8)
+	dst.Push(((v >> 8) & 0xFF) as U8)
 	dst.Push((v & 0xFF) as U8)
 }
 
 fun PushBeU64(dst: List[U8], v: U64) {
-	dst.Push((v >> 56 & 0xFFu64) as U8)
-	dst.Push((v >> 48 & 0xFFu64) as U8)
-	dst.Push((v >> 40 & 0xFFu64) as U8)
-	dst.Push((v >> 32 & 0xFFu64) as U8)
-	dst.Push((v >> 24 & 0xFFu64) as U8)
-	dst.Push((v >> 16 & 0xFFu64) as U8)
-	dst.Push((v >> 8 & 0xFFu64) as U8)
+	dst.Push(((v >> 56) & 0xFFu64) as U8)
+	dst.Push(((v >> 48) & 0xFFu64) as U8)
+	dst.Push(((v >> 40) & 0xFFu64) as U8)
+	dst.Push(((v >> 32) & 0xFFu64) as U8)
+	dst.Push(((v >> 24) & 0xFFu64) as U8)
+	dst.Push(((v >> 16) & 0xFFu64) as U8)
+	dst.Push(((v >> 8) & 0xFFu64) as U8)
 	dst.Push((v & 0xFFu64) as U8)
 }
 
@@ -238,16 +243,38 @@ fun ZeroBytes(n: I64) -> List[U8] {
 }
 
 fun AlertDescriptionName(code: U8) -> String {
-	if code == ALERT_CLOSE_NOTIFY { return "close_notify" }
-	if code == ALERT_UNEXPECTED_MESSAGE { return "unexpected_message" }
-	if code == ALERT_BAD_RECORD_MAC { return "bad_record_mac" }
-	if code == ALERT_RECORD_OVERFLOW { return "record_overflow" }
-	if code == ALERT_HANDSHAKE_FAILURE { return "handshake_failure" }
-	if code == ALERT_BAD_CERTIFICATE { return "bad_certificate" }
-	if code == ALERT_CERTIFICATE_EXPIRED { return "certificate_expired" }
-	if code == ALERT_UNKNOWN_CA { return "unknown_ca" }
-	if code == ALERT_DECODE_ERROR { return "decode_error" }
-	if code == ALERT_DECRYPT_ERROR { return "decrypt_error" }
-	if code == ALERT_PROTOCOL_VERSION { return "protocol_version" }
+	if code == ALERT_CLOSE_NOTIFY {
+		return "close_notify"
+	}
+	if code == ALERT_UNEXPECTED_MESSAGE {
+		return "unexpected_message"
+	}
+	if code == ALERT_BAD_RECORD_MAC {
+		return "bad_record_mac"
+	}
+	if code == ALERT_RECORD_OVERFLOW {
+		return "record_overflow"
+	}
+	if code == ALERT_HANDSHAKE_FAILURE {
+		return "handshake_failure"
+	}
+	if code == ALERT_BAD_CERTIFICATE {
+		return "bad_certificate"
+	}
+	if code == ALERT_CERTIFICATE_EXPIRED {
+		return "certificate_expired"
+	}
+	if code == ALERT_UNKNOWN_CA {
+		return "unknown_ca"
+	}
+	if code == ALERT_DECODE_ERROR {
+		return "decode_error"
+	}
+	if code == ALERT_DECRYPT_ERROR {
+		return "decrypt_error"
+	}
+	if code == ALERT_PROTOCOL_VERSION {
+		return "protocol_version"
+	}
 	"alert(" + (code as I64).ToString() + ")"
 }

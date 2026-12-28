@@ -113,7 +113,9 @@ def TlcpServerHandshake {
 		let outgoing: List[U8] = []
 		for self.state != SRV_DONE {
 			let step = try TryParseRecord(self.wireBuf.AsSlice(), self.wireOff[0], self.cfg.limits)
-			if !step.hasRecord { break }
+			if !step.hasRecord {
+				break
+			}
 			self.wireOff.Set(0, self.wireOff[0] + step.consumed)
 			CompactWireBuffer(self.wireBuf, self.wireOff)
 
@@ -211,7 +213,12 @@ def TlcpServerHandshake {
 			let certRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, certMsg.AsSlice())
 			AppendSlice(out, certRec.AsSlice())
 
-			let skeMsg = try BuildServerKeyExchange(self.signPriv, self.clientRandom.AsSlice(), self.serverRandom.AsSlice(), self.cfg.encCertDer.AsSlice())
+			let skeMsg = try BuildServerKeyExchange(
+				self.signPriv,
+				self.clientRandom.AsSlice(),
+				self.serverRandom.AsSlice(),
+				self.cfg.encCertDer.AsSlice(),
+			)
 			self.transcript.Write(skeMsg)
 			let skeRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, skeMsg.AsSlice())
 			AppendSlice(out, skeRec.AsSlice())
@@ -228,7 +235,11 @@ def TlcpServerHandshake {
 			let shdRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, shdMsg.AsSlice())
 			AppendSlice(out, shdRec.AsSlice())
 
-			self.state = if self.cfg.requireClientAuth { SRV_WAIT_CLIENT_CERT } else { SRV_WAIT_CKE }
+			self.state = if self.cfg.requireClientAuth {
+				SRV_WAIT_CLIENT_CERT
+			} else {
+				SRV_WAIT_CKE
+			}
 			return .Ok(out)
 		}
 		if self.state == SRV_WAIT_CLIENT_CERT {
@@ -254,12 +265,33 @@ def TlcpServerHandshake {
 
 			let ms = try DeriveMasterSecret(pms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
 			self.masterSecret = ms
-			let km = try DeriveKeyMaterial(self.suite, ms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
-			let rc = try TlcpRecordCipher.New(self.suite, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, self.cfg.limits)
-			let wc = try TlcpRecordCipher.New(self.suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, self.cfg.limits)
+			let km = try DeriveKeyMaterial(
+				self.suite,
+				ms.AsSlice(),
+				self.clientRandom.AsSlice(),
+				self.serverRandom.AsSlice(),
+			)
+			let rc = try TlcpRecordCipher.New(
+				self.suite,
+				km.clientWriteKey,
+				km.clientMacKey,
+				km.clientWriteIv,
+				self.cfg.limits,
+			)
+			let wc = try TlcpRecordCipher.New(
+				self.suite,
+				km.serverWriteKey,
+				km.serverMacKey,
+				km.serverWriteIv,
+				self.cfg.limits,
+			)
 			self.readCipher = .Some(rc)
 			self.writeCipher = .Some(wc)
-			self.state = if self.cfg.requireClientAuth { SRV_WAIT_CV } else { SRV_WAIT_CCS }
+			self.state = if self.cfg.requireClientAuth {
+				SRV_WAIT_CV
+			} else {
+				SRV_WAIT_CCS
+			}
 			return .Ok(emptyOut)
 		}
 		if self.state == SRV_WAIT_CV {

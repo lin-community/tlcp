@@ -16,28 +16,37 @@ pub struct VerifiedDualCerts {
 /// - Encryption certificate MUST carry `keyEncipherment` (`KU_KEY_ENCIPHERMENT`) or
 ///   `dataEncipherment` (`KU_DATA_ENCIPHERMENT`).
 pub fun ValidateDualCertKeyUsage(signCert: asn1.X509Summary, encCert: asn1.X509Summary) -> Unit ! TlcpError {
-	if !signCert.hasKeyUsage || signCert.keyUsageBits & asn1.KU_DIGITAL_SIGNATURE == 0u32 {
+	if !signCert.hasKeyUsage || (signCert.keyUsageBits & asn1.KU_DIGITAL_SIGNATURE) == 0u32 {
 		return .Err(TlcpError.New(.KeyUsageMismatch, "tlcp: signing certificate missing digitalSignature KeyUsage"))
 	}
 	let encMask = asn1.KU_KEY_ENCIPHERMENT | asn1.KU_DATA_ENCIPHERMENT
-	if !encCert.hasKeyUsage || encCert.keyUsageBits & encMask == 0u32 {
-		return .Err(TlcpError.New(.KeyUsageMismatch, "tlcp: encryption certificate missing keyEncipherment/dataEncipherment KeyUsage"))
+	if !encCert.hasKeyUsage || (encCert.keyUsageBits & encMask) == 0u32 {
+		return .Err(TlcpError.New(
+			.KeyUsageMismatch,
+			"tlcp: encryption certificate missing keyEncipherment/dataEncipherment KeyUsage",
+		))
 	}
 	.Ok(.())
 }
 
 fun AsciiLowerByte(b: U8) -> U8 {
-	if b >= b'A' && b <= b'Z' { return b + 32u8 }
+	if b >= b'A' && b <= b'Z' {
+		return b + 32u8
+	}
 	b
 }
 
 fun EqIgnoreCaseAscii(a: String, b: String) -> Bool {
 	let ab = a.Bytes()
 	let bb = b.Bytes()
-	if ab.Len() != bb.Len() { return false }
+	if ab.Len() != bb.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < ab.Len() {
-		if AsciiLowerByte(ab[i]) != AsciiLowerByte(bb[i]) { return false }
+		if AsciiLowerByte(ab[i]) != AsciiLowerByte(bb[i]) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -45,8 +54,12 @@ fun EqIgnoreCaseAscii(a: String, b: String) -> Bool {
 
 /// Matches a DNS pattern (exact or single-label left wildcard `*.example.com`) against `host`.
 fun MatchDnsPattern(pattern: String, host: String) -> Bool {
-	if pattern.Len() == 0 || host.Len() == 0 { return false }
-	if EqIgnoreCaseAscii(pattern, host) { return true }
+	if pattern.Len() == 0 || host.Len() == 0 {
+		return false
+	}
+	if EqIgnoreCaseAscii(pattern, host) {
+		return true
+	}
 	let pb = pattern.Bytes()
 	let hb = host.Bytes()
 	if pb.Len() >= 3 && pb[0] == b'*' && pb[1] == b'.' {
@@ -59,7 +72,9 @@ fun MatchDnsPattern(pattern: String, host: String) -> Bool {
 			}
 			pi += 1
 		}
-		if dotCount < 1 { return false }
+		if dotCount < 1 {
+			return false
+		}
 		// Find first dot in host; wildcard matches exactly one non-empty label.
 		var firstDot: I64 = -1
 		var hi: I64 = 0
@@ -70,9 +85,13 @@ fun MatchDnsPattern(pattern: String, host: String) -> Bool {
 			}
 			hi += 1
 		}
-		if firstDot <= 0 { return false }
+		if firstDot <= 0 {
+			return false
+		}
 		let suffixLen = pb.Len() - 1
-		if hb.Len() - firstDot != suffixLen { return false }
+		if hb.Len() - firstDot != suffixLen {
+			return false
+		}
 		var k: I64 = 0
 		for k < suffixLen {
 			if AsciiLowerByte(pb[1 + k]) != AsciiLowerByte(hb[firstDot + k]) {
@@ -87,16 +106,22 @@ fun MatchDnsPattern(pattern: String, host: String) -> Bool {
 
 /// Verifies that `serverName` matches the certificate's SAN entries (DNS/IP), or CN when no SAN is present.
 pub fun VerifyHostnameMatch(cert: asn1.X509Summary, serverName: String) -> Unit ! TlcpError {
-	if serverName.Len() == 0 { return .Ok(.()) }
+	if serverName.Len() == 0 {
+		return .Ok(.())
+	}
 	if cert.sanDns.Len() > 0 || cert.sanIps.Len() > 0 {
 		var i: I64 = 0
 		for i < cert.sanDns.Len() {
-			if MatchDnsPattern(cert.sanDns[i], serverName) { return .Ok(.()) }
+			if MatchDnsPattern(cert.sanDns[i], serverName) {
+				return .Ok(.())
+			}
 			i += 1
 		}
 		var j: I64 = 0
 		for j < cert.sanIps.Len() {
-			if EqIgnoreCaseAscii(cert.sanIps[j], serverName) { return .Ok(.()) }
+			if EqIgnoreCaseAscii(cert.sanIps[j], serverName) {
+				return .Ok(.())
+			}
 			j += 1
 		}
 		return .Err(TlcpError.New(.BadCert, "tlcp: certificate SAN does not match serverName '" + serverName + "'"))
@@ -118,7 +143,9 @@ fun VerifyCertValidityAt(cert: asn1.X509Summary, nowSec: I64, role: String) -> U
 }
 
 fun VerifySm2CertSignature(cert: asn1.X509Summary, issuer: asn1.X509Summary) -> Bool {
-	if cert.sigAlgOid != asn1.OID_SM2_WITH_SM3 { return false }
+	if cert.sigAlgOid != asn1.OID_SM2_WITH_SM3 {
+		return false
+	}
 	let issuerPub = match Sm2KeyFromX509(issuer) {
 		.Ok(pk) => pk
 		.Err(_) => return false
@@ -131,22 +158,37 @@ fun VerifySm2CertSignature(cert: asn1.X509Summary, issuer: asn1.X509Summary) -> 
 }
 
 fun BytesEqualSlice(a: Slice[U8], b: Slice[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
-fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermediates: List[asn1.X509Summary], roots: List[asn1.X509Summary], rootDers: List[List[U8]], nowSec: I64, maxDepth: I64, role: String) -> Unit ! TlcpError {
+fun VerifyLeafAgainstPool(
+	leaf: asn1.X509Summary,
+	leafDer: Slice[U8],
+	intermediates: List[asn1.X509Summary],
+	roots: List[asn1.X509Summary],
+	rootDers: List[List[U8]],
+	nowSec: I64,
+	maxDepth: I64,
+	role: String,
+) -> Unit ! TlcpError {
 	try VerifyCertValidityAt(leaf, nowSec, role)
 
 	// 1. Direct pinned trust match.
 	var r: I64 = 0
 	for r < rootDers.Len() {
-		if BytesEqualSlice(leafDer, rootDers[r].AsSlice()) { return .Ok(.()) }
+		if BytesEqualSlice(leafDer, rootDers[r].AsSlice()) {
+			return .Ok(.())
+		}
 		r += 1
 	}
 
@@ -159,7 +201,7 @@ fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermedia
 		for ri < roots.Len() {
 			let root = roots[ri]
 			if current.issuerCn == root.subjectCn {
-				if root.isCa && root.hasKeyUsage && root.keyUsageBits & asn1.KU_KEY_CERT_SIGN == 0u32 {
+				if root.isCa && root.hasKeyUsage && (root.keyUsageBits & asn1.KU_KEY_CERT_SIGN) == 0u32 {
 					ri += 1
 					continue
 				}
@@ -176,11 +218,12 @@ fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermedia
 		for ii < intermediates.Len() {
 			let inter = intermediates[ii]
 			if current.issuerCn == inter.subjectCn && inter.isCa {
-				if inter.hasKeyUsage && inter.keyUsageBits & asn1.KU_KEY_CERT_SIGN == 0u32 {
+				if inter.hasKeyUsage && (inter.keyUsageBits & asn1.KU_KEY_CERT_SIGN) == 0u32 {
 					ii += 1
 					continue
 				}
-				if VerifyCertValidityAt(inter, nowSec, "intermediate CA").IsOk() && VerifySm2CertSignature(current, inter) {
+				if VerifyCertValidityAt(inter, nowSec, "intermediate CA").IsOk() &&
+						VerifySm2CertSignature(current, inter) {
 					current = inter
 					foundInter = true
 					break
@@ -188,7 +231,9 @@ fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermedia
 			}
 			ii += 1
 		}
-		if !foundInter { break }
+		if !foundInter {
+			break
+		}
 		depth += 1
 	}
 
@@ -200,7 +245,14 @@ fun VerifyLeafAgainstPool(leaf: asn1.X509Summary, leafDer: Slice[U8], intermedia
 /// KeyUsage separation is ALWAYS enforced regardless of `skipTrustVerify`.
 /// When `skipTrustVerify` is `false`, validity times (against `nowSec`), CA trust & SM2 signatures,
 /// and optional `serverName` hostname matching are all strictly verified.
-pub fun VerifyDualCertChainAt(certsDer: List[List[U8]], rootCasDer: List[List[U8]], serverName: String, nowSec: I64, skipTrustVerify: Bool, limits: TlcpLimits) -> VerifiedDualCerts ! TlcpError {
+pub fun VerifyDualCertChainAt(
+	certsDer: List[List[U8]],
+	rootCasDer: List[List[U8]],
+	serverName: String,
+	nowSec: I64,
+	skipTrustVerify: Bool,
+	limits: TlcpLimits,
+) -> VerifiedDualCerts ! TlcpError {
 	if certsDer.Len() < 2 {
 		return .Err(TlcpError.New(.BadCert, "tlcp: dual-certificate chain requires at least 2 certificates (signing + encryption)"))
 	}
@@ -249,8 +301,26 @@ pub fun VerifyDualCertChainAt(certsDer: List[List[U8]], rootCasDer: List[List[U8
 			}
 			ii += 1
 		}
-		try VerifyLeafAgainstPool(signCert, certsDer[0].AsSlice(), intermediates, roots, rootCasDer, nowSec, limits.maxCertChainLen, "signing")
-		try VerifyLeafAgainstPool(encCert, certsDer[1].AsSlice(), intermediates, roots, rootCasDer, nowSec, limits.maxCertChainLen, "encryption")
+		try VerifyLeafAgainstPool(
+			signCert,
+			certsDer[0].AsSlice(),
+			intermediates,
+			roots,
+			rootCasDer,
+			nowSec,
+			limits.maxCertChainLen,
+			"signing",
+		)
+		try VerifyLeafAgainstPool(
+			encCert,
+			certsDer[1].AsSlice(),
+			intermediates,
+			roots,
+			rootCasDer,
+			nowSec,
+			limits.maxCertChainLen,
+			"encryption",
+		)
 		if serverName.Len() > 0 {
 			try VerifyHostnameMatch(signCert, serverName)
 		}

@@ -9,14 +9,17 @@ import std.net
 import std.time
 
 fun ClassifyNetError(op: String, errMsg: String) -> TlcpError {
-	if errMsg.Contains("TimedOut") || errMsg.Contains("timed out") || errMsg.Contains("timeout") || errMsg.Contains("WouldBlock") {
+	if errMsg.Contains("TimedOut") || errMsg.Contains("timed out") ||
+			errMsg.Contains("timeout") || errMsg.Contains("WouldBlock") {
 		return TlcpError.New(.Timeout, "tlcp: " + op + " timed out: " + errMsg)
 	}
 	TlcpError.New(.Io, "tlcp: " + op + " failed: " + errMsg)
 }
 
 fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! TlcpError {
-	if data.Len() == 0 { return .Ok(.()) }
+	if data.Len() == 0 {
+		return .Ok(.())
+	}
 	var conn = tcp
 	match io.WriteAll[net.TcpStream](var conn, data.AsSlice()) {
 		.Ok(_) => .Ok(.())
@@ -26,15 +29,13 @@ fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! TlcpError {
 
 fun NormalizeTimeoutNanos(d: time.Duration) -> I64 {
 	let ns = d.AsNanos()
-	if ns > 0 {
-		ns
-	} else {
-		0
-	}
+	if ns > 0 { ns } else { 0 }
 }
 
 fun TimeoutMsToNanos(ms: I64) -> I64 {
-	if ms <= 0 { return 0 }
+	if ms <= 0 {
+		return 0
+	}
 	NormalizeTimeoutNanos(time.Duration.FromMillis(ms))
 }
 
@@ -59,7 +60,13 @@ pub struct TlcpStream {
 }
 
 def TlcpStream {
-	fun FromSession(tcp: net.TcpStream, sess: TlcpSessionState, limits: TlcpLimits, readTimeoutMs: I64, writeTimeoutMs: I64) -> TlcpStream {
+	fun FromSession(
+		tcp: net.TcpStream,
+		sess: TlcpSessionState,
+		limits: TlcpLimits,
+		readTimeoutMs: I64,
+		writeTimeoutMs: I64,
+	) -> TlcpStream {
 		let appBuf: List[U8] = []
 		TlcpStream{
 			tcp: tcp
@@ -122,7 +129,9 @@ def TlcpStream {
 	}
 
 	fun CompactWire(var self) {
-		if self.wireOff == 0 { return }
+		if self.wireOff == 0 {
+			return
+		}
 		if self.wireOff >= self.wireBuf.Len() {
 			self.wireBuf.Clear()
 			self.wireOff = 0
@@ -241,7 +250,9 @@ def TlcpStream {
 
 	/// Sends an encrypted TLCP `close_notify` alert and closes the underlying TCP stream (idempotent).
 	pub fun Close(var self) {
-		if self.closedBox[0] { return }
+		if self.closedBox[0] {
+			return
+		}
 		self.closedBox.Set(0, true)
 		var wc = self.writeCipherBox[0]
 		let alertPayload: List[U8] = [ALERT_WARNING, ALERT_CLOSE_NOTIFY]
@@ -267,7 +278,9 @@ def TlcpClient {
 			.Err(e) => {
 				// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS Resolve("localhost") fallback)
 				if EqIgnoreCaseAscii(host, "localhost") {
-					let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+					let loopback: List[net.IpAddr] = [
+						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6(),
+					]
 					loopback
 				} else {
 					return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
@@ -277,8 +290,12 @@ def TlcpClient {
 		if addrs.Len() == 0 {
 			return .Err(TlcpError.New(.Io, "tlcp: no addresses resolved for " + host))
 		}
-		let connectTimeoutMs = if cfg.readTimeoutMs > 0 { cfg.readTimeoutMs } else { 30000 }
-		let connectOpts = net.ConnectOptions{
+		let connectTimeoutMs = if cfg.readTimeoutMs > 0 {
+			cfg.readTimeoutMs
+		} else {
+			30000
+		}
+		let connectOpts = net.ConnectConfig{
 			timeout: time.Duration.FromMillis(connectTimeoutMs)
 			noDelay: true
 			keepAlive: false
@@ -297,7 +314,11 @@ def TlcpClient {
 						tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.writeTimeoutMs))
 					}
 					_ = tcp.SetNoDelay(true)
-					let verifyName = if cfg.serverName.Len() > 0 { cfg.serverName } else { host }
+					let verifyName = if cfg.serverName.Len() > 0 {
+						cfg.serverName
+					} else {
+						host
+					}
 					match TlcpClient.Handshake(tcp, verifyName, cfg) {
 						.Ok(stream) => return .Ok(stream)
 						.Err(e) => {

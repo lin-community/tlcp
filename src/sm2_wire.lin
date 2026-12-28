@@ -31,7 +31,7 @@ fun DecodeSm2Coord32(rawInt: List[U8]) -> List[U8] ! TlcpError {
 	if n == 0 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: empty SM2Cipher coordinate integer"))
 	}
-	if rawInt[0] & 0x80u8 != 0u8 {
+	if (rawInt[0] & 0x80u8) != 0u8 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: negative SM2Cipher coordinate integer"))
 	}
 	var start: I64 = 0

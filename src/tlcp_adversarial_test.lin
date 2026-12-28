@@ -33,7 +33,18 @@ fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
 	}
 
 	// 4. Certificate with NO KeyUsage extension at all must be rejected.
-	let noKuCert = IssueSm2Cert("noku.example.com", "Lin TLCP Test Root CA", 0x69u8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["noku.example.com"], false, 0)
+	let noKuCert = IssueSm2Cert(
+		"noku.example.com",
+		"Lin TLCP Test Root CA",
+		0x69u8,
+		"240101000000Z",
+		"350101000000Z",
+		pki.caKey.PublicKey(),
+		pki.caKey,
+		["noku.example.com"],
+		false,
+		0,
+	)
 	match VerifyDualCertChainAt([noKuCert, pki.srvEncCertDer], emptyCas, "", nowSec, true, limits) {
 		.Ok(_) => t.Assert(false, "signing cert without KeyUsage must be rejected")
 		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
@@ -52,7 +63,18 @@ fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
 	}
 
 	// 6. Encryption cert with ONLY dataEncipherment (no keyEncipherment) must be accepted.
-	let dataEncCert = IssueSm2Cert("tlcp.example.com", "Lin TLCP Test Root CA", 0x6Au8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["tlcp.example.com"], false, asn1.KEY_USAGE_DATA_ENCIPHERMENT)
+	let dataEncCert = IssueSm2Cert(
+		"tlcp.example.com",
+		"Lin TLCP Test Root CA",
+		0x6Au8,
+		"240101000000Z",
+		"350101000000Z",
+		pki.caKey.PublicKey(),
+		pki.caKey,
+		["tlcp.example.com"],
+		false,
+		asn1.KEY_USAGE_DATA_ENCIPHERMENT,
+	)
 	match VerifyDualCertChainAt([pki.srvSignCertDer, dataEncCert], [pki.caCertDer], "tlcp.example.com", nowSec, false, limits) {
 		.Ok(_) => {}
 		.Err(e) => panic ("dataEncipherment cert should pass: " + e.ToString())
@@ -61,7 +83,18 @@ fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
 	// 7. Untrusted CA, empty CAs, expiry, not-yet-valid, hostname mismatch, and wildcard rules.
 	let rogueCaKey = MakeDeterministicSm2Key(0x81u8)
 	let emptySans: List[String] = []
-	let rogueCaCert = IssueSm2Cert("Rogue Test CA", "Rogue Test CA", 0x81u8, "240101000000Z", "350101000000Z", rogueCaKey.PublicKey(), rogueCaKey, emptySans, true, asn1.KEY_USAGE_KEY_CERT_SIGN)
+	let rogueCaCert = IssueSm2Cert(
+		"Rogue Test CA",
+		"Rogue Test CA",
+		0x81u8,
+		"240101000000Z",
+		"350101000000Z",
+		rogueCaKey.PublicKey(),
+		rogueCaKey,
+		emptySans,
+		true,
+		asn1.KEY_USAGE_KEY_CERT_SIGN,
+	)
 	let chain: List[List[U8]] = [pki.srvSignCertDer, pki.srvEncCertDer]
 
 	match VerifyDualCertChainAt(chain, [rogueCaCert], "tlcp.example.com", nowSec, false, limits) {
@@ -85,7 +118,18 @@ fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
 	}
 
-	let wcCert = IssueSm2Cert("*.example.com", "Lin TLCP Test Root CA", 0x7Au8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["*.example.com"], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let wcCert = IssueSm2Cert(
+		"*.example.com",
+		"Lin TLCP Test Root CA",
+		0x7Au8,
+		"240101000000Z",
+		"350101000000Z",
+		pki.caKey.PublicKey(),
+		pki.caKey,
+		["*.example.com"],
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
 	let wcSum = match asn1.ParseX509Summary(wcCert.AsSlice()) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
@@ -98,7 +142,18 @@ fun TestKeyUsageAndCertValidationAdversarial(t: ^testing.Test) {
 		.Ok(_) => t.Assert(false, "wildcard must not span multiple labels")
 		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
 	}
-	let badWcCert = IssueSm2Cert("*.com", "Lin TLCP Test Root CA", 0x7Bu8, "240101000000Z", "350101000000Z", pki.caKey.PublicKey(), pki.caKey, ["*.com"], false, asn1.KEY_USAGE_DIGITAL_SIGNATURE)
+	let badWcCert = IssueSm2Cert(
+		"*.com",
+		"Lin TLCP Test Root CA",
+		0x7Bu8,
+		"240101000000Z",
+		"350101000000Z",
+		pki.caKey.PublicKey(),
+		pki.caKey,
+		["*.com"],
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
 	let badWcSum = match asn1.ParseX509Summary(badWcCert.AsSlice()) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
@@ -362,7 +417,7 @@ fun TestVersionDowngradeAndRecordOverflowLimits(t: ^testing.Test) {
 	var vi: I64 = 0
 	for vi < badVersions.Len() {
 		let v = badVersions[vi]
-		let hi = (v >> 8 & 0xFFu16) as U8
+		let hi = ((v >> 8) & 0xFFu16) as U8
 		let lo = (v & 0xFFu16) as U8
 
 		// ClientHello downgrade

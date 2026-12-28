@@ -74,9 +74,9 @@ pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRe
 fun FormatHexU16(v: U16) -> String {
 	let hex: Slice[U8] = b"0123456789abcdef"
 	let out = List[U8].WithCapacity(4)
-	out.Push(hex[(v >> 12 & 0xFu16) as I64])
-	out.Push(hex[(v >> 8 & 0xFu16) as I64])
-	out.Push(hex[(v >> 4 & 0xFu16) as I64])
+	out.Push(hex[((v >> 12) & 0xFu16) as I64])
+	out.Push(hex[((v >> 8) & 0xFu16) as I64])
+	out.Push(hex[((v >> 4) & 0xFu16) as I64])
 	out.Push(hex[(v & 0xFu16) as I64])
 	String.FromBytes(out.AsSlice())
 }
@@ -107,7 +107,7 @@ fun CtSelectI64(a: I64, b: I64, chooseA: U8) -> I64 {
 	let mask = 0u64 - (chooseA & 1u8) as U64
 	let au = a as U64
 	let bu = b as U64
-	(bu ^ mask & (au ^ bu)) as I64
+	(bu ^ (mask & (au ^ bu))) as I64
 }
 
 /// Stateful per-direction TLCP 1.1 record cipher supporting `ECC_SM4_GCM_SM3` and `ECC_SM4_CBC_SM3`.
@@ -123,7 +123,13 @@ pub struct TlcpRecordCipher {
 
 def TlcpRecordCipher {
 	/// Constructs a new per-direction record cipher with sequence number initialized to `0`.
-	pub fun New(suite: TlcpSuite, encKey: List[U8], macKey: List[U8], implicitIv: List[U8], limits: TlcpLimits) -> TlcpRecordCipher ! TlcpError {
+	pub fun New(
+		suite: TlcpSuite,
+		encKey: List[U8],
+		macKey: List[U8],
+		implicitIv: List[U8],
+		limits: TlcpLimits,
+	) -> TlcpRecordCipher ! TlcpError {
 		try limits.Validate()
 		if encKey.Len() != 16 {
 			return .Err(TlcpError.New(.Handshake, "tlcp: SM4 key must be 16 bytes"))
@@ -168,7 +174,12 @@ def TlcpRecordCipher {
 	/// Encrypts `plaintext` into a complete 5-byte-framed TLCP 1.1 record.
 	/// For deterministic testing, callers may pass `explicitIv` (8B for GCM or 16B for CBC);
 	/// pass an empty slice for standard operation (seq_num nonce for GCM, OS CSPRNG IV for CBC).
-	pub fun EncryptRecordWithIv(var self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> List[U8] ! TlcpError {
+	pub fun EncryptRecordWithIv(
+		var self,
+		contentType: U8,
+		plaintext: Slice[U8],
+		explicitIv: Slice[U8],
+	) -> List[U8] ! TlcpError {
 		if plaintext.Len() > self.limits.maxRecordPlaintextBytes {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext exceeds maxRecordPlaintextBytes"))
 		}
@@ -273,7 +284,7 @@ def TlcpRecordCipher {
 		let iv = if explicitIv.Len() == 16 {
 			SliceToList(explicitIv)
 		} else {
-			match rand.RandomBytes(16) {
+			match rand.Bytes(16) {
 				.Ok(bs) => bs
 				.Err(_) => return .Err(TlcpError.New(.Protocol, "tlcp: CSPRNG failed for CBC IV"))
 			}
@@ -358,15 +369,15 @@ def TlcpRecordCipher {
 		var si: I64 = 0
 		for si < scanLen {
 			let inPad = CtLtMaskU8(si, totalPad) & padRangeOk
-			let diff = dec[plainLen - 1 - si] ^ padByte as U8
-			badPad = badPad | diff & inPad
+			let diff = dec[plainLen - 1 - si] ^ (padByte as U8)
+			badPad = badPad | (diff & inPad)
 			si += 1
 		}
 
 		let rawContentLen = plainLen - 32 - totalPad
 		let contentLen = CtSelectI64(rawContentLen, 0, padRangeOk)
 		let lenWithinLimit = CtLeMaskU8(contentLen, self.limits.maxRecordPlaintextBytes)
-		badPad = badPad | (lenWithinLimit ^ 0xFFu8) & 1u8
+		badPad = badPad | ((lenWithinLimit ^ 0xFFu8) & 1u8)
 		let safeLen = CtSelectI64(contentLen, 0, lenWithinLimit)
 
 		// 2. Constant-time MAC extraction from window [winStart ..= plainLen - 32].
@@ -380,7 +391,7 @@ def TlcpRecordCipher {
 			let eqMask = CtEqMaskU8(pos, macStart)
 			var mk: I64 = 0
 			for mk < 32 {
-				extractedMac.Set(mk, extractedMac[mk] | dec[pos + mk] & eqMask)
+				extractedMac.Set(mk, extractedMac[mk] | (dec[pos + mk] & eqMask))
 				mk += 1
 			}
 			pos += 1
@@ -405,12 +416,12 @@ def TlcpRecordCipher {
 		var macDiff: U8 = 0u8
 		var k: I64 = 0
 		for k < 32 {
-			macDiff = macDiff | expectedMac[k] ^ extractedMac[k]
+			macDiff = macDiff | (expectedMac[k] ^ extractedMac[k])
 			k += 1
 		}
 		// Keep dummyDigest live without affecting correctness (x ^ x == 0).
 		let keepDummy = dummyDigest[0] ^ dummyDigest[0]
-		if badPad | macDiff | keepDummy != 0u8 {
+		if (badPad | macDiff | keepDummy) != 0u8 {
 			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
 		}
 		.Ok(CopyRange(dec, 0, safeLen))
