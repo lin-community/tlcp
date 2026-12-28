@@ -120,12 +120,12 @@ pub struct TlcpRecordCipher {
 	implicitIv: List[U8]
 	seq: U64
 	limits: TlcpLimits
-	hmacState: HmacSm3State
-	aadBuf: List[U8]
-	nonceBuf: List[U8]
-	scratchBuf: List[U8]
-	macScratch: List[U8]
-	blockTmp: List[U8]
+	hmacState: ?HmacSm3State = .None
+	aadBuf: List[U8] = []
+	nonceBuf: List[U8] = []
+	scratchBuf: List[U8] = []
+	macScratch: List[U8] = []
+	blockTmp: List[U8] = []
 }
 
 def TlcpRecordCipher {
@@ -157,9 +157,9 @@ def TlcpRecordCipher {
 			.Ok(c) => c
 			.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
 		}
-		let hmacState = match suite {
-			.EccSm4CbcSm3 => HmacSm3State.New(macKey.AsSlice())
-			.EccSm4GcmSm3 => HmacSm3State{ inner: gm.Sm3Hasher.New(); outer: gm.Sm3Hasher.New() }
+		let hmacState: ?HmacSm3State = match suite {
+			.EccSm4CbcSm3 => .Some(HmacSm3State.New(macKey.AsSlice()))
+			.EccSm4GcmSm3 => .None
 		}
 		.Ok(TlcpRecordCipher{
 			suite: suite
@@ -315,7 +315,10 @@ def TlcpRecordCipher {
 		if plaintext.Len() > 0 {
 			self.macScratch.AppendSlice(plaintext)
 		}
-		let mac = self.hmacState.SumTwo(self.aadBuf, self.macScratch)
+		let mac = match self.hmacState {
+			.Some(hs) => hs.SumTwo(self.aadBuf, self.macScratch)
+			.None => HmacSm3State.New(self.macKey.AsSlice()).SumTwo(self.aadBuf, self.macScratch)
+		}
 
 		let padByte = (padLen - 1) as U8
 		self.scratchBuf.Clear()
@@ -466,7 +469,10 @@ def TlcpRecordCipher {
 		if safeLen > 0 {
 			self.macScratch.AppendSlice(dec.AsSlice()[0..safeLen])
 		}
-		let expectedMac = self.hmacState.SumTwo(self.aadBuf, self.macScratch)
+		let expectedMac = match self.hmacState {
+			.Some(hs) => hs.SumTwo(self.aadBuf, self.macScratch)
+			.None => HmacSm3State.New(self.macKey.AsSlice()).SumTwo(self.aadBuf, self.macScratch)
+		}
 
 		// Equalize SM3 hashing work across possible padding lengths (Lucky-13 mitigation).
 		var dummyHasher = gm.Sm3Hasher.New()
