@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`>=0.3.0`, `SM2`/`SM3`/`SM4`) and `lin-community/asn1` (`>=0.1.0`, strict DER & X.509 v3).
 
 - Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
-- Pure Lin (zero FFI, zero `unsafe`, pure registry transitive dependencies)
+- Pure Lin (zero FFI, pure registry transitive dependencies, `// SAFETY:`-audited internal `unsafe`)
 - Dual-certificate suites: **`ECC_SM4_GCM_SM3` (`0xE053`)** and **`ECC_SM4_CBC_SM3` (`0xE013`)**
 - Optional mutual authentication (**mTLS**) with dual client certificates (signing + encryption)
 - **Sans-IO** handshake & record state machines (`TlcpClientHandshake`, `TlcpServerHandshake`, `TlcpRecordCipher` with precomputed HMAC-SM3 states, reusable record scratch buffers, pinned constant-time CBC pass, and bulk byte ops) + target-gated (`BuildTarget.HAS_NET`) `TlcpClient`, `TlcpServer`, and `TlcpStream` (`std.rand.Bytes` and `net.ConnectConfig`)
@@ -16,7 +16,7 @@ Add `tlcp` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/tlcp" = "0.1.4"
+"lin-community/tlcp" = "0.1.5"
 ```
 
 ## Quick Start
@@ -88,19 +88,20 @@ let raw = tlcp.Sm2Asn1DerToRawC1C3C2(cipherDer.AsSlice())
 | --- | --- |
 | `errors.lin` | `TlcpErrorKind` (`Handshake`, `BadCert`, `KeyUsageMismatch`, `DecryptFailed`, `Protocol`, `Downgrade`, `LimitExceeded`, `Timeout`, `Io`), `TlcpError` |
 | `types.lin` | `TLCP_VERSION` (`0x0101`), `SUITE_ECC_SM4_GCM_SM3` (`0xE053`), `SUITE_ECC_SM4_CBC_SM3` (`0xE013`), `TlcpSuite` (`EccSm4GcmSm3`, `EccSm4CbcSm3`), `TlcpLimits`, `TlcpClientConfig`, `TlcpServerConfig` |
-| `prf.lin` | `Sm3Prf`, `DeriveMasterSecret`, `DeriveKeyMaterial`, `TlcpKeyMaterial`, `ComputeVerifyData` |
+| `prf.lin` | `Sm3Prf`, `DeriveMasterSecret`, `DeriveKeyMaterial`, `TlcpKeyMaterial` (`Zeroize`), `ComputeVerifyData` |
 | `sm2_wire.lin` | `Sm2RawC1C3C2ToAsn1Der`, `Sm2Asn1DerToRawC1C3C2`, `Sm2Asn1DerToRawC1C3C2WithLimits`, `BuildSm2SpkiDer`, `Sm2KeyFromX509` |
 | `cert.lin` | `VerifiedDualCerts`, `ValidateDualCertKeyUsage`, `VerifyHostnameMatch`, `VerifyDualCertChainAt` |
-| `record.lin` | `RawRecord`, `EncodePlaintextRecord`, `TryParseRecord`, `TlcpRecordCipher` (`EncryptRecord`, `EncryptRecordWithIv`, `DecryptRecord`) |
+| `record.lin` | `RawRecord`, `EncodePlaintextRecord`, `TryParseRecord`, `TlcpRecordCipher` (`EncryptRecord`, `EncryptRecordWithIv`, `DecryptRecord`, `Zeroize`, `IsZeroized`) |
 | `handshake_msg.lin` | `BuildClientHello`/`ParseClientHello`, `BuildServerHello`/`ParseServerHello`, `BuildCertificateMessage`/`ParseCertificateMessage`, `BuildServerKeyExchange`/`VerifyServerKeyExchange`, `BuildClientKeyExchange`/`DecryptClientKeyExchange`, `BuildCertificateVerify`/`VerifyCertificateVerify`, `BuildFinishedMessage` |
-| `handshake.lin`, `handshake_server.lin` | `TlcpSessionState`, `TlcpClientHandshake` (`NewAt`, `Start`, `Feed`, `IsComplete`, `TakeEstablished`), `TlcpServerHandshake` (`NewAt`, `Feed`, `IsComplete`, `TakeEstablished`) |
+| `handshake.lin`, `handshake_server.lin` | `TlcpSessionState` (`Zeroize`), `TlcpClientHandshake` (`NewAt`, `Start`, `Feed`, `IsComplete`, `TakeEstablished`, `Zeroize`), `TlcpServerHandshake` (`NewAt`, `Feed`, `IsComplete`, `TakeEstablished`, `Zeroize`) |
 | `stream.lin` (`HAS_NET`) | `TlcpClient` (`Connect`, `Handshake`), `TlcpServer` (`Accept`), `TlcpStream` (`Read`, `WriteAll`, `WriteString`, `SetReadTimeout`, `SetWriteTimeout`, `Close`, `Suite`, `PeerSignCert`, `PeerEncCert`, `IsMutualAuth`) |
 
 ## Security Hard Lines
 
 - **GM/T 0009 `SM2Cipher` DER wire interoperability**: `ClientKeyExchange` encrypts the 48-byte `PreMasterSecret` under the server encryption certificate's SM2 public key and converts between `gm`'s raw `C1C3C2` format and canonical GM/T 0009 ASN.1 DER `SM2Cipher` via `asn1`. `ServerKeyExchange` signs `client_random || server_random || uint24(len) || server_enc_cert_der` with the server signing private key using `gm.Sm2DefaultUserId()` and encodes the signature with `Sm2Signature.ToDerBytes()`.
 - **Strict dual-certificate KeyUsage separation**: Always enforced (even when `insecureSkipVerify = true`). Signing certificates lacking `digitalSignature` or encryption certificates lacking `keyEncipherment`/`dataEncipherment` are rejected immediately with `.KeyUsageMismatch`.
-- **Constant-time SM4-CBC padding + HMAC-SM3**: `DecryptRecord` for `ECC_SM4_CBC_SM3` performs branchless padding validation, constant-time MAC extraction, unconditional HMAC-SM3 computation with tail-block work equalization, and returns a single uniform `.DecryptFailed` (`tlcp: bad record mac`) error to prevent padding oracle leakage.
+- **Constant-time SM4-CBC padding + HMAC-SM3**: `DecryptRecord` for `ECC_SM4_CBC_SM3` performs branchless padding validation, constant-time MAC extraction, unconditional HMAC-SM3 computation with exact SM3 compression-block equalization (Lucky-13 mitigation), and returns a single uniform `.DecryptFailed` (`tlcp: bad record mac`) error to prevent padding oracle leakage.
+- **Volatile secret zeroization**: PreMasterSecret, MasterSecret, key-expansion blocks, SM2 private key copies, HMAC-SM3 states, SM4 traffic keys/round keys, and decrypted buffers are wiped via `std.crypto.Zeroize` (`mem.VolatileWrite`) upon handshake completion, fatal error, or `Close()`/`Zeroize()`.
 - **Anti-downgrade & framing budgets**: Any protocol version other than `0x0101` (e.g., `0x0300`, `0x0301`, `0x0303`, or PreMasterSecret version rollback) is rejected with `.Downgrade`. `TlcpLimits` caps record plaintext (`16 KiB`), ciphertext (`18 KiB`), handshake message size (`128 KiB`), certificate chain length (`8`), certificate size (`64 KiB`), and queued handshake bytes (`256 KiB`).
 
 ## Performance Baselines

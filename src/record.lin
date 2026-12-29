@@ -2,6 +2,7 @@
 
 import core.mem
 import gm
+import std.crypto
 import std.rand
 
 /// A framed raw TLCP wire record (`5-byte header + fragment`).
@@ -120,16 +121,19 @@ pub struct TlcpRecordCipher {
 	implicitIv: List[U8]
 	seq: U64
 	limits: TlcpLimits
+	zeroized: Bool = false
 	hmacState: ?HmacSm3State = .None
 	aadBuf: List[U8] = []
 	nonceBuf: List[U8] = []
 	scratchBuf: List[U8] = []
 	macScratch: List[U8] = []
 	blockTmp: List[U8] = []
+	dummyBlock: List[U8] = []
 }
 
 def TlcpRecordCipher {
 	/// Constructs a new per-direction record cipher with sequence number initialized to `0`.
+	/// Copies key material defensively so callers can zeroize their `TlcpKeyMaterial` immediately.
 	pub fun New(
 		suite: TlcpSuite,
 		encKey: List[U8],
@@ -153,29 +157,68 @@ def TlcpRecordCipher {
 				}
 			}
 		}
-		let sm4 = match gm.Sm4Cipher.New(encKey) {
+		let ownedEncKey = SliceToList(encKey.AsSlice())
+		let ownedMacKey = SliceToList(macKey.AsSlice())
+		let ownedIv = SliceToList(implicitIv.AsSlice())
+		let sm4 = match gm.Sm4Cipher.New(ownedEncKey) {
 			.Ok(c) => c
-			.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
+			.Err(e) => {
+				ZeroizeBytes(ownedEncKey)
+				ZeroizeBytes(ownedMacKey)
+				ZeroizeBytes(ownedIv)
+				return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
+			}
 		}
 		let hmacState: ?HmacSm3State = match suite {
-			.EccSm4CbcSm3 => .Some(HmacSm3State.New(macKey.AsSlice()))
+			.EccSm4CbcSm3 => .Some(HmacSm3State.New(ownedMacKey.AsSlice()))
 			.EccSm4GcmSm3 => .None
 		}
 		.Ok(TlcpRecordCipher{
 			suite: suite
 			sm4: sm4
-			encKey: encKey
-			macKey: macKey
-			implicitIv: implicitIv
+			encKey: ownedEncKey
+			macKey: ownedMacKey
+			implicitIv: ownedIv
 			seq: 0u64
 			limits: limits
+			zeroized: false
 			hmacState: hmacState
 			aadBuf: List[U8].WithCapacity(13)
 			nonceBuf: List[U8].WithCapacity(12)
 			scratchBuf: List[U8].New()
 			macScratch: List[U8].New()
 			blockTmp: ZeroBytes(16)
+			dummyBlock: ZeroBytes(64)
 		})
+	}
+
+	/// Securely overwrites all traffic keys, IVs, SM4 round keys, HMAC states, and scratch buffers
+	/// using volatile stores, and marks this cipher unusable.
+	pub fun Zeroize(var self) {
+		self.zeroized = true
+		ZeroizeAndClear(self.encKey)
+		ZeroizeAndClear(self.macKey)
+		ZeroizeAndClear(self.implicitIv)
+		ZeroizeAndClear(self.aadBuf)
+		ZeroizeAndClear(self.nonceBuf)
+		ZeroizeAndClear(self.scratchBuf)
+		ZeroizeAndClear(self.macScratch)
+		ZeroizeAndClear(self.blockTmp)
+		ZeroizeAndClear(self.dummyBlock)
+		if let .Some(hs) = self.hmacState {
+			var hsMut = hs
+			hsMut.Zeroize()
+		}
+		self.hmacState = .None
+		if let .Ok(zeroSm4) = gm.Sm4Cipher.New(ZeroBytes(16)) {
+			self.sm4 = zeroSm4
+		}
+		self.seq = 0u64
+	}
+
+	/// Returns true when `Zeroize()` has wiped this cipher's key material.
+	pub fun IsZeroized(self) -> Bool {
+		self.zeroized
 	}
 
 	/// Returns the active cipher suite.
@@ -197,6 +240,9 @@ def TlcpRecordCipher {
 		plaintext: Slice[U8],
 		explicitIv: Slice[U8],
 	) -> List[U8] ! TlcpError {
+		if self.zeroized {
+			return .Err(TlcpError.New(.Protocol, "tlcp: record cipher has been zeroized"))
+		}
 		if plaintext.Len() > self.limits.maxRecordPlaintextBytes {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext exceeds maxRecordPlaintextBytes"))
 		}
@@ -219,6 +265,9 @@ def TlcpRecordCipher {
 
 	/// Authenticates and decrypts a TLCP 1.1 record fragment.
 	pub fun DecryptRecord(var self, contentType: U8, version: U16, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+		if self.zeroized {
+			return .Err(TlcpError.New(.Protocol, "tlcp: record cipher has been zeroized"))
+		}
 		if version != TLCP_VERSION {
 			return .Err(TlcpError.New(.Downgrade, "tlcp: invalid encrypted record version"))
 		}
@@ -249,6 +298,11 @@ def TlcpRecordCipher {
 		let fragLen = 8 + plaintext.Len() + 16
 		if fragLen > self.limits.maxRecordCiphertextBytes {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
+		}
+		defer {
+			ZeroizeAndClear(self.scratchBuf)
+			ZeroizeAndClear(self.nonceBuf)
+			ZeroizeAndClear(self.aadBuf)
 		}
 		self.nonceBuf.Clear()
 		self.nonceBuf.AppendSlice(self.implicitIv.AsSlice())
@@ -288,6 +342,11 @@ def TlcpRecordCipher {
 		if ptLen > self.limits.maxRecordPlaintextBytes {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext record_overflow"))
 		}
+		defer {
+			ZeroizeAndClear(self.scratchBuf)
+			ZeroizeAndClear(self.nonceBuf)
+			ZeroizeAndClear(self.aadBuf)
+		}
 		self.nonceBuf.Clear()
 		self.nonceBuf.AppendSlice(self.implicitIv.AsSlice())
 		self.nonceBuf.AppendSlice(fragment[0..8])
@@ -309,6 +368,12 @@ def TlcpRecordCipher {
 		if fragLen > self.limits.maxRecordCiphertextBytes {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
 		}
+		defer {
+			ZeroizeAndClear(self.scratchBuf)
+			ZeroizeAndClear(self.macScratch)
+			ZeroizeAndClear(self.aadBuf)
+			ZeroizeBytes(self.blockTmp)
+		}
 
 		self.FillRecordAad(contentType, plaintext.Len())
 		self.macScratch.Clear()
@@ -317,7 +382,16 @@ def TlcpRecordCipher {
 		}
 		let mac = match self.hmacState {
 			.Some(hs) => hs.SumTwo(self.aadBuf, self.macScratch)
-			.None => HmacSm3State.New(self.macKey.AsSlice()).SumTwo(self.aadBuf, self.macScratch)
+			.None => {
+				var tmpHmac = HmacSm3State.New(self.macKey.AsSlice())
+				defer {
+					tmpHmac.Zeroize()
+				}
+				tmpHmac.SumTwo(self.aadBuf, self.macScratch)
+			}
+		}
+		defer {
+			ZeroizeBytes(mac)
 		}
 
 		let padByte = (padLen - 1) as U8
@@ -376,12 +450,18 @@ def TlcpRecordCipher {
 
 	/// Constant-time SM4-CBC decrypt + TLS/TLCP padding check + HMAC-SM3 verification.
 	/// Never branches on padding byte validity before computing and comparing HMAC-SM3,
-	/// extracts the candidate MAC without secret-dependent indexing, equalizes SM3 work,
-	/// and always returns a single uniform `.DecryptFailed` error on any mismatch.
+	/// extracts the candidate MAC without secret-dependent indexing, equalizes exact SM3
+	/// compression block count across all padding lengths (Lucky-13 mitigation), wipes
+	/// sensitive temporaries, and always returns a single uniform `.DecryptFailed` error.
 	fun DecryptCbcFragmentCt(self, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
 		// Need 16B explicit IV + at least 3 blocks (48B: 32B MAC + >=1B pad_len rounded to 16).
 		if fragment.Len() < 64 || (fragment.Len() - 16) % 16 != 0 {
 			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+		defer {
+			ZeroizeAndClear(self.scratchBuf)
+			ZeroizeAndClear(self.macScratch)
+			ZeroizeAndClear(self.aadBuf)
 		}
 		let plainLen = fragment.Len() - 16
 		let ctBuf = self.scratchBuf
@@ -395,7 +475,10 @@ def TlcpRecordCipher {
 		for plainLen - off >= 16 {
 			match self.sm4.DecryptBlockInto(dec, off, ctBuf, 16 + off) {
 				.Ok(_) => {}
-				.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+				.Err(_) => {
+					ZeroizeBytes(dec)
+					return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+				}
 			}
 			off += 16
 		}
@@ -463,7 +546,7 @@ def TlcpRecordCipher {
 			}
 		}
 
-		// 3. Unconditional HMAC-SM3 computation + dummy tail compression to equalize SM3 work.
+		// 3. Unconditional HMAC-SM3 computation + exact SM3 block-count equalization (Lucky-13 mitigation).
 		self.FillRecordAad(contentType, safeLen)
 		self.macScratch.Clear()
 		if safeLen > 0 {
@@ -471,16 +554,32 @@ def TlcpRecordCipher {
 		}
 		let expectedMac = match self.hmacState {
 			.Some(hs) => hs.SumTwo(self.aadBuf, self.macScratch)
-			.None => HmacSm3State.New(self.macKey.AsSlice()).SumTwo(self.aadBuf, self.macScratch)
+			.None => {
+				var tmpHmac = HmacSm3State.New(self.macKey.AsSlice())
+				defer {
+					tmpHmac.Zeroize()
+				}
+				tmpHmac.SumTwo(self.aadBuf, self.macScratch)
+			}
 		}
 
-		// Equalize SM3 hashing work across possible padding lengths (Lucky-13 mitigation).
+		// Inner HMAC-SM3 compresses `((13 + safeLen + 9) + 63) / 64 = (safeLen + 85) / 64` blocks
+		// after the 64-byte ipad block. Max possible `safeLen` is `plainLen - 33`, yielding
+		// `maxBlocks = (plainLen + 52) / 64`. Running `extraBlocks = maxBlocks - realBlocks` dummy
+		// 64-byte blocks plus `Finalize()` makes total SM3 compressions `maxBlocks + 1`, invariant
+		// with respect to secret `safeLen`.
+		let realBlocks = (safeLen + 85) / 64
+		let maxBlocks = (plainLen + 52) / 64
+		let extraBlocks = if maxBlocks > realBlocks {
+			maxBlocks - realBlocks
+		} else {
+			0
+		}
 		var dummyHasher = gm.Sm3Hasher.New()
-		let tailLen = plainLen - safeLen
-		if tailLen > 0 {
-			self.macScratch.Clear()
-			self.macScratch.AppendSlice(dec.AsSlice()[safeLen..plainLen])
-			dummyHasher.Write(self.macScratch)
+		var eb: I64 = 0
+		for eb < extraBlocks {
+			dummyHasher.Write(self.dummyBlock)
+			eb += 1
 		}
 		let dummyDigest = dummyHasher.Finalize()
 
@@ -493,8 +592,16 @@ def TlcpRecordCipher {
 		}
 		// Keep dummyDigest live without affecting correctness (x ^ x == 0).
 		let keepDummy = dummyDigest[0] ^ dummyDigest[0]
+		ZeroizeBytes(expectedMac)
+		crypto.Zeroize(extractedMac.AsSlice())
+		ZeroizeBytes(dummyDigest)
 		if (badPad | macDiff | keepDummy) != 0u8 {
+			ZeroizeBytes(dec)
 			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+		// Wipe trailing MAC + padding bytes before truncating `dec` to `safeLen`.
+		if safeLen < plainLen {
+			crypto.Zeroize(dec.AsSlice()[safeLen..plainLen])
 		}
 		// SAFETY: `0 <= safeLen <= plainLen == dec.Len()`, verified constant-time above.
 		unsafe {

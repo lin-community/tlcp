@@ -20,7 +20,7 @@ fun TestConcurrentLoopbackRace(t: ^testing.Test) {
 		.Err(e) => panic ("localAddr failed: " + e.ToString())
 	}
 
-	let workerCount: I64 = 4
+	let workerCount: I64 = 8
 	let srvCfg = TlcpServerConfig{
 		signCertDer: pki.srvSignCertDer
 		signKey: pki.srvSignKey
@@ -532,10 +532,17 @@ fun RunSansIoPair(
 	}
 	var cSess = try cli.TakeEstablished()
 	var sSess = try srv.TakeEstablished()
+	defer {
+		cSess.Zeroize()
+		sSess.Zeroize()
+	}
 	let msg = gm.StringToBytes("GM/T 0024-2014 Sans-IO TLCP 1.1 verified!")
 	let wire = try cSess.writeCipher.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice())
 	let dec = try sSess.readCipher.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, wire.AsSlice()[5..wire.Len()])
-	.Ok(gm.ConstantTimeEqual(msg, dec) && cSess.suite == sSess.suite)
+	let reply = gm.StringToBytes("GM/T 0024-2014 server-to-client verified!")
+	let sWire = try sSess.writeCipher.EncryptRecord(CONTENT_APPLICATION_DATA, reply.AsSlice())
+	let sDec = try cSess.readCipher.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, sWire.AsSlice()[5..sWire.Len()])
+	.Ok(gm.ConstantTimeEqual(msg, dec) && gm.ConstantTimeEqual(reply, sDec) && cSess.suite == sSess.suite)
 }
 
 @Test
@@ -543,7 +550,7 @@ fun TestSansIoHandshakeBothSuitesAndMtls(t: ^testing.Test) {
 	let pki = BuildTestPki(0x41u8)
 	let nowSec: I64 = 1790000000
 
-	// 1. ECC_SM4_GCM_SM3 with 13-byte fragmented delivery.
+	// 1. ECC_SM4_GCM_SM3 (server-auth) with 13-byte fragmented delivery.
 	let cliGcm = TlcpClientConfig{
 		serverName: "tlcp.example.com"
 		rootCas: [pki.caCertDer]
@@ -562,7 +569,44 @@ fun TestSansIoHandshakeBothSuitesAndMtls(t: ^testing.Test) {
 	}
 	t.Assert(okGcm, "GCM sans-io handshake failed")
 
-	// 2. ECC_SM4_CBC_SM3 with mTLS and 17-byte fragmented delivery.
+	// 2. ECC_SM4_GCM_SM3 with mTLS and 19-byte fragmented delivery.
+	let cliGcmMtls = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		clientSignCertDer: pki.cliSignCertDer
+		clientSignKey: pki.cliSignKey
+		clientEncCertDer: pki.cliEncCertDer
+		clientEncKey: pki.cliEncKey
+	}
+	let srvGcmMtls = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	let okGcmMtls = match RunSansIoPair(cliGcmMtls, srvGcmMtls, "tlcp.example.com", nowSec, 19) {
+		.Ok(v) => v
+		.Err(e) => panic ("GCM mTLS sans-io: " + e.ToString())
+	}
+	t.Assert(okGcmMtls, "GCM mTLS sans-io handshake failed")
+
+	// 3. ECC_SM4_CBC_SM3 (server-auth) with 11-byte fragmented delivery.
+	let cliCbc = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4CbcSm3]
+	}
+	let okCbcOnly = match RunSansIoPair(cliCbc, srvGcm, "tlcp.example.com", nowSec, 11) {
+		.Ok(v) => v
+		.Err(e) => panic ("CBC sans-io: " + e.ToString())
+	}
+	t.Assert(okCbcOnly, "CBC sans-io handshake failed")
+
+	// 4. ECC_SM4_CBC_SM3 with mTLS and 17-byte fragmented delivery.
 	let cliCbcMtls = TlcpClientConfig{
 		serverName: "127.0.0.1"
 		rootCas: [pki.caCertDer]
@@ -720,6 +764,8 @@ fun TestLoopback256KiBFragmentationAndMtls(t: ^testing.Test) {
 		t.Assert(gm.ConstantTimeEqual(ackDigest, expectedDigest), "256 KiB loopback server SM3 digest mismatch")
 		stream.Close()
 		stream.Close()
+		t.Assert(stream.readCipher.IsZeroized(), "readCipher must be zeroized after Close")
+		t.Assert(stream.writeCipherBox[0].IsZeroized(), "writeCipher must be zeroized after Close")
 
 		let srvOk = <-srvResultCh ?? false
 		t.Assert(srvOk, "server 256 KiB mTLS check failed")
@@ -727,4 +773,96 @@ fun TestLoopback256KiBFragmentationAndMtls(t: ^testing.Test) {
 		listener.Close()
 		si += 1
 	}
+}
+
+@Test
+fun TestStreamCloseAndFatalDecryptZeroizesKeys(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x5Du8)
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var listener = match net.TcpListener.Listen(addr) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => panic e.ToString()
+	}
+
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+
+	// Server completes handshake, then writes a 1-bit flipped encrypted application record over raw TCP.
+	let srvDone = Channel[Bool].New(1)
+	let srvHandle = spawn {
+		var sentBad = false
+		match listener.Accept() {
+			.Ok(tcp) => match TlcpServer.Accept(tcp, srvCfg) {
+				.Ok(s) => {
+					var st = s
+					var wc = st.writeCipherBox[0]
+					let payload = gm.StringToBytes("secret-payload-to-corrupt")
+					match wc.EncryptRecord(CONTENT_APPLICATION_DATA, payload.AsSlice()) {
+						.Ok(rec) => {
+							st.writeCipherBox.Set(0, wc)
+							// Flip 1 bit in GCM tag.
+							rec.Set(rec.Len() - 1, rec[rec.Len() - 1] ^ 0x01u8)
+							_ = SendAllTcp(st.tcp, rec)
+							sentBad = true
+						}
+						.Err(_) => {}
+					}
+					st.Close()
+				}
+				.Err(_) => {
+					var tcpMut = tcp
+					tcpMut.Close()
+				}
+			}
+			.Err(_) => {}
+		}
+		_ = srvDone <- sentBad
+		true
+	}
+
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	var stream = match TlcpClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => panic ("connect: " + e.ToString())
+	}
+	match stream.Read(1024) {
+		.Ok(_) => t.Assert(false, "1-bit flipped record over TCP must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+	}
+	// Stream must be poisoned and both ciphers zeroized immediately after fatal decrypt error.
+	t.Assert(stream.readCipher.IsZeroized(), "readCipher must be zeroized on fatal DecryptFailed")
+	t.Assert(stream.writeCipherBox[0].IsZeroized(), "writeCipher must be zeroized on fatal DecryptFailed")
+	t.Equal(stream.appBuf.Len(), 0)
+	t.Equal(stream.wireBuf.Len(), 0)
+	match stream.WriteAll("after-fatal".Bytes()) {
+		.Ok(_) => t.Assert(false, "WriteAll after fatal error must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Io)
+	}
+	match stream.Read(16) {
+		.Ok(_) => t.Assert(false, "Read after fatal error must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Io)
+	}
+	stream.Close()
+
+	let sOk = <-srvDone ?? false
+	t.Assert(sOk, "server failed to send corrupted record")
+	_ = srvHandle.Join()
+	listener.Close()
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tlcp"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin GM/T 0024-2014 TLCP 1.1 dual-certificate (signing + encryption) transport layer supporting ECC_SM4_GCM_SM3 (0xE053), ECC_SM4_CBC_SM3 (0xE013), optional mTLS, and GM/T 0009 SM2Cipher DER wire interop."

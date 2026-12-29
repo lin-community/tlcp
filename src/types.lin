@@ -1,6 +1,7 @@
 //! Protocol constants, cipher suites, limits, configuration types, and byte helpers.
 
 import core.mem
+import std.crypto
 
 /// GM/T 0024-2014 TLCP 1.1 protocol version (`0x0101`).
 pub const TLCP_VERSION: U16 = 0x0101u16
@@ -246,6 +247,19 @@ fun ZeroBytes(n: I64) -> List[U8] {
 		}
 	}
 	out
+}
+
+/// Securely overwrites every byte of `buf` in place using volatile stores.
+fun ZeroizeBytes(buf: List[U8]) {
+	if buf.Len() > 0 {
+		crypto.Zeroize(buf.AsSlice())
+	}
+}
+
+/// Securely overwrites every byte of `buf` using volatile stores, then resets its length to 0.
+fun ZeroizeAndClear(buf: List[U8]) {
+	ZeroizeBytes(buf)
+	buf.Clear()
 }
 
 fun AlertDescriptionName(code: U8) -> String {

@@ -178,6 +178,34 @@ def TlcpStream {
 		.Err(TlcpError.New(.Protocol, "tlcp: unreachable record loop exit"))
 	}
 
+	fun WipeState(var self) {
+		self.readCipher.Zeroize()
+		var wc = self.writeCipherBox[0]
+		wc.Zeroize()
+		self.writeCipherBox.Set(0, wc)
+		ZeroizeAndClear(self.appBuf)
+		self.appOff = 0
+		ZeroizeAndClear(self.wireBuf)
+		self.wireOff = 0
+	}
+
+	fun AbortWithAlert(var self, alertDesc: U8) {
+		if self.closedBox[0] {
+			return
+		}
+		self.closedBox.Set(0, true)
+		if alertDesc != 0u8 {
+			var wc = self.writeCipherBox[0]
+			let alertPayload: List[U8] = [ALERT_FATAL, alertDesc]
+			if let .Ok(rec) = wc.EncryptRecord(CONTENT_ALERT, alertPayload.AsSlice()) {
+				self.writeCipherBox.Set(0, wc)
+				_ = SendAllTcp(self.tcp, rec)
+			}
+		}
+		self.WipeState()
+		self.tcp.Close()
+	}
+
 	/// Reads up to `maxBytes` of decrypted application data (returns empty list on clean `close_notify` EOF).
 	pub fun Read(var self, maxBytes: I64) -> List[U8] ! TlcpError {
 		if maxBytes <= 0 {
@@ -192,24 +220,49 @@ def TlcpStream {
 				let empty: List[U8] = []
 				return .Ok(empty)
 			}
-			let rec = try self.ReadNextRecord()
-			let pt = try self.readCipher.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice())
+			let rec = match self.ReadNextRecord() {
+				.Ok(r) => r
+				.Err(e) => {
+					match e.kind {
+						.Downgrade => self.AbortWithAlert(ALERT_PROTOCOL_VERSION)
+						.LimitExceeded => self.AbortWithAlert(ALERT_RECORD_OVERFLOW)
+						.Protocol => self.AbortWithAlert(ALERT_DECODE_ERROR)
+						_ => {}
+					}
+					return .Err(e)
+				}
+			}
+			let pt = match self.readCipher.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice()) {
+				.Ok(p) => p
+				.Err(e) => {
+					let desc = if e.kind == .LimitExceeded {
+						ALERT_RECORD_OVERFLOW
+					} else {
+						ALERT_BAD_RECORD_MAC
+					}
+					self.AbortWithAlert(desc)
+					return .Err(e)
+				}
+			}
 			if rec.contentType == CONTENT_APPLICATION_DATA {
 				if pt.Len() > 0 {
 					self.appBuf = pt
 					self.appOff = 0
 				}
 			} else if rec.contentType == CONTENT_ALERT {
-				if pt.Len() >= 2 && pt[1] == ALERT_CLOSE_NOTIFY {
+				if pt.Len() == 2 && pt[1] == ALERT_CLOSE_NOTIFY {
 					self.eof = true
+					self.readCipher.Zeroize()
 					let empty: List[U8] = []
 					return .Ok(empty)
 				}
-				if pt.Len() >= 2 {
+				self.AbortWithAlert(0u8)
+				if pt.Len() == 2 && (pt[0] == ALERT_WARNING || pt[0] == ALERT_FATAL) {
 					return .Err(TlcpError.New(.Protocol, "tlcp: peer alert: " + AlertDescriptionName(pt[1])))
 				}
 				return .Err(TlcpError.New(.Protocol, "tlcp: peer sent malformed alert"))
 			} else {
+				self.AbortWithAlert(ALERT_UNEXPECTED_MESSAGE)
 				return .Err(TlcpError.New(.Protocol, "tlcp: unexpected post-handshake record content type"))
 			}
 		}
@@ -226,6 +279,7 @@ def TlcpStream {
 		let out = CopyRange(self.appBuf, self.appOff, self.appOff + take)
 		self.appOff += take
 		if self.appOff >= self.appBuf.Len() {
+			ZeroizeAndClear(self.appBuf)
 			let empty: List[U8] = []
 			self.appBuf = empty
 			self.appOff = 0
@@ -245,10 +299,10 @@ def TlcpStream {
 			let remain = data.Len() - off
 			let take = if remain < chunkMax { remain } else { chunkMax }
 			let rec = try wc.EncryptRecord(CONTENT_APPLICATION_DATA, data[off..off + take])
+			self.writeCipherBox.Set(0, wc)
 			try SendAllTcp(self.tcp, rec)
 			off += take
 		}
-		self.writeCipherBox.Set(0, wc)
 		.Ok(.())
 	}
 
@@ -257,7 +311,8 @@ def TlcpStream {
 		self.WriteAll(s.Bytes())
 	}
 
-	/// Sends an encrypted TLCP `close_notify` alert and closes the underlying TCP stream (idempotent).
+	/// Sends an encrypted TLCP `close_notify` alert, volatile-wipes traffic keys and buffers,
+	/// and closes the underlying TCP stream (idempotent).
 	pub fun Close(var self) {
 		if self.closedBox[0] {
 			return
@@ -269,6 +324,7 @@ def TlcpStream {
 			self.writeCipherBox.Set(0, wc)
 			_ = SendAllTcp(self.tcp, rec)
 		}
+		self.WipeState()
 		self.tcp.Close()
 	}
 }
@@ -356,6 +412,9 @@ def TlcpClient {
 		}
 		let nowSec = time.SystemTime.Now().UnixSeconds()
 		var hs = try TlcpClientHandshake.NewAt(cfg, serverName, nowSec)
+		defer {
+			hs.Zeroize()
+		}
 		let firstFlight = try hs.Start()
 		try SendAllTcp(conn, firstFlight)
 
@@ -394,6 +453,9 @@ def TlcpServer {
 		}
 		let nowSec = time.SystemTime.Now().UnixSeconds()
 		var hs = try TlcpServerHandshake.NewAt(srvCfg, nowSec)
+		defer {
+			hs.Zeroize()
+		}
 
 		let readBuf = List[U8].WithCapacity(4096)
 		for !hs.IsComplete() {

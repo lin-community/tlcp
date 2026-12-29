@@ -201,7 +201,7 @@ fun VerifyLeafAgainstPool(
 		for ri < roots.Len() {
 			let root = roots[ri]
 			if current.issuerCn == root.subjectCn {
-				if root.isCa && root.hasKeyUsage && (root.keyUsageBits & asn1.KU_KEY_CERT_SIGN) == 0u32 {
+				if root.hasKeyUsage && (root.keyUsageBits & asn1.KU_KEY_CERT_SIGN) == 0u32 {
 					ri += 1
 					continue
 				}

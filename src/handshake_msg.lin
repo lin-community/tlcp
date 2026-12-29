@@ -212,6 +212,29 @@ pub fun ParseServerHello(body: Slice[U8]) -> ParsedServerHello ! TlcpError {
 	if comp != 0u8 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: unsupported ServerHello compression method"))
 	}
+	pos += 3
+	if pos < body.Len() {
+		if pos + 2 > body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: truncated ServerHello extensions"))
+		}
+		let extTotal = ReadBeU16(body, pos) as I64
+		pos += 2
+		if pos + extTotal != body.Len() {
+			return .Err(TlcpError.New(.Protocol, "tlcp: ServerHello extensions length mismatch"))
+		}
+		let extEnd = pos + extTotal
+		for pos < extEnd {
+			if pos + 4 > extEnd {
+				return .Err(TlcpError.New(.Protocol, "tlcp: truncated ServerHello extension header"))
+			}
+			let extLen = ReadBeU16(body, pos + 2) as I64
+			pos += 4
+			if pos + extLen > extEnd {
+				return .Err(TlcpError.New(.Protocol, "tlcp: truncated ServerHello extension data"))
+			}
+			pos += extLen
+		}
+	}
 	.Ok(ParsedServerHello{
 		version: version
 		random: random
@@ -397,10 +420,12 @@ pub fun DecryptClientKeyExchange(body: Slice[U8], serverEncPrivKey: gm.Sm2Privat
 		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: ClientKeyExchange SM2 decryption failed"))
 	}
 	if pms.Len() != 48 {
+		ZeroizeBytes(pms)
 		return .Err(TlcpError.New(.DecryptFailed, "tlcp: decrypted PreMasterSecret length is not 48"))
 	}
 	let pmsVersion = ReadBeU16(pms.AsSlice(), 0)
 	if pmsVersion != TLCP_VERSION {
+		ZeroizeBytes(pms)
 		return .Err(TlcpError.New(.Downgrade, "tlcp: PreMasterSecret version rollback detected"))
 	}
 	.Ok(pms)

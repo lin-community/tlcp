@@ -27,8 +27,8 @@ pub struct TlcpServerHandshake {
 	peerEncCert: ?asn1.X509Summary
 	clientSignPub: ?gm.Sm2PublicKey
 	masterSecret: List[U8]
-	readCipher: ?TlcpRecordCipher
-	writeCipher: ?TlcpRecordCipher
+	readCipherBox: List[?TlcpRecordCipher] = [.None]
+	writeCipherBox: List[?TlcpRecordCipher] = [.None]
 	readEncrypted: Bool
 	wireBuf: List[U8]
 	wireOff: List[I64]
@@ -84,8 +84,8 @@ def TlcpServerHandshake {
 			peerEncCert: .None
 			clientSignPub: .None
 			masterSecret: empty3
-			readCipher: .None
-			writeCipher: .None
+			readCipherBox: [.None]
+			writeCipherBox: [.None]
 			readEncrypted: false
 			wireBuf: empty4
 			wireOff: [0]
@@ -97,6 +97,28 @@ def TlcpServerHandshake {
 	/// Returns true when the server handshake has completed and session keys are ready.
 	pub fun IsComplete(self) -> Bool {
 		self.state == SRV_DONE
+	}
+
+	/// Securely overwrites server private key copies, master secret, pending ciphers, and buffers.
+	pub fun Zeroize(var self) {
+		self.signPriv.Zeroize()
+		self.encPriv.Zeroize()
+		ZeroizeAndClear(self.masterSecret)
+		if let .Some(rc) = self.readCipherBox[0] {
+			var rcMut = rc
+			rcMut.Zeroize()
+		}
+		self.readCipherBox.Set(0, .None)
+		if let .Some(wc) = self.writeCipherBox[0] {
+			var wcMut = wc
+			wcMut.Zeroize()
+		}
+		self.writeCipherBox.Set(0, .None)
+		ZeroizeSm3Hasher(var self.transcript)
+		ZeroizeAndClear(self.hsBuf)
+		self.hsOff.Set(0, 0)
+		ZeroizeAndClear(self.wireBuf)
+		self.wireOff.Set(0, 0)
 	}
 
 	/// Feeds incoming wire bytes from the client and returns outgoing record bytes to transmit.
@@ -121,8 +143,29 @@ def TlcpServerHandshake {
 
 			let rec = step.record
 			if rec.contentType == CONTENT_ALERT {
-				if rec.fragment.Len() >= 2 {
-					return .Err(TlcpError.New(.Protocol, "tlcp: client alert: " + AlertDescriptionName(rec.fragment[1])))
+				let alertBytes = if self.readEncrypted {
+					match self.readCipherBox[0] {
+						.Some(rc) => {
+							var rcMut = rc
+							let pt = match rcMut.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice()) {
+								.Ok(p) => p
+								.Err(e) => {
+									self.readCipherBox.Set(0, .Some(rcMut))
+									self.Zeroize()
+									return .Err(e)
+								}
+							}
+							self.readCipherBox.Set(0, .Some(rcMut))
+							pt
+						}
+						.None => return .Err(TlcpError.New(.Protocol, "tlcp: missing client read cipher"))
+					}
+				} else {
+					rec.fragment
+				}
+				self.Zeroize()
+				if alertBytes.Len() == 2 && (alertBytes[0] == ALERT_WARNING || alertBytes[0] == ALERT_FATAL) {
+					return .Err(TlcpError.New(.Protocol, "tlcp: client alert: " + AlertDescriptionName(alertBytes[1])))
 				}
 				return .Err(TlcpError.New(.Protocol, "tlcp: malformed client alert"))
 			}
@@ -142,17 +185,30 @@ def TlcpServerHandshake {
 			}
 
 			let hsPayload = if self.readEncrypted {
-				match self.readCipher {
+				match self.readCipherBox[0] {
 					.Some(rc) => {
 						var rcMut = rc
-						let pt = try rcMut.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice())
-						self.readCipher = .Some(rcMut)
+						let pt = match rcMut.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice()) {
+							.Ok(p) => p
+							.Err(e) => {
+								self.readCipherBox.Set(0, .Some(rcMut))
+								self.Zeroize()
+								return .Err(e)
+							}
+						}
+						self.readCipherBox.Set(0, .Some(rcMut))
 						pt
 					}
 					.None => return .Err(TlcpError.New(.Protocol, "tlcp: missing client read cipher"))
 				}
 			} else {
+				if rec.fragment.Len() > self.cfg.limits.maxRecordPlaintextBytes {
+					return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext handshake record exceeds maxRecordPlaintextBytes"))
+				}
 				rec.fragment
+			}
+			if hsPayload.Len() == 0 {
+				return .Err(TlcpError.New(.Protocol, "tlcp: empty handshake record fragment"))
 			}
 			if self.hsBuf.Len() - self.hsOff[0] + hsPayload.Len() > self.cfg.limits.maxQueuedBytes {
 				return .Err(TlcpError.New(.LimitExceeded, "tlcp: queued handshake message bytes exceeded"))
@@ -170,6 +226,10 @@ def TlcpServerHandshake {
 						AppendSlice(outgoing, reply.AsSlice())
 					}
 				}
+			}
+			if self.state == SRV_DONE && self.hsBuf.Len() - self.hsOff[0] != 0 {
+				self.Zeroize()
+				return .Err(TlcpError.New(.Protocol, "tlcp: trailing handshake bytes after client Finished"))
 			}
 		}
 		.Ok(outgoing)
@@ -219,6 +279,7 @@ def TlcpServerHandshake {
 				self.serverRandom.AsSlice(),
 				self.cfg.encCertDer.AsSlice(),
 			)
+			self.signPriv.Zeroize()
 			self.transcript.Write(skeMsg)
 			let skeRec = try EncodePlaintextRecord(CONTENT_HANDSHAKE, skeMsg.AsSlice())
 			AppendSlice(out, skeRec.AsSlice())
@@ -261,16 +322,23 @@ def TlcpServerHandshake {
 				return .Err(TlcpError.New(.Protocol, "tlcp: expected ClientKeyExchange"))
 			}
 			let pms = try DecryptClientKeyExchange(msg.body.AsSlice(), self.encPriv)
+			self.encPriv.Zeroize()
+			defer {
+				ZeroizeBytes(pms)
+			}
 			self.transcript.Write(msg.raw)
 
 			let ms = try DeriveMasterSecret(pms.AsSlice(), self.clientRandom.AsSlice(), self.serverRandom.AsSlice())
 			self.masterSecret = ms
-			let km = try DeriveKeyMaterial(
+			var km = try DeriveKeyMaterial(
 				self.suite,
 				ms.AsSlice(),
 				self.clientRandom.AsSlice(),
 				self.serverRandom.AsSlice(),
 			)
+			defer {
+				km.Zeroize()
+			}
 			let rc = try TlcpRecordCipher.New(
 				self.suite,
 				km.clientWriteKey,
@@ -285,8 +353,8 @@ def TlcpServerHandshake {
 				km.serverWriteIv,
 				self.cfg.limits,
 			)
-			self.readCipher = .Some(rc)
-			self.writeCipher = .Some(wc)
+			self.readCipherBox.Set(0, .Some(rc))
+			self.writeCipherBox.Set(0, .Some(wc))
 			self.state = if self.cfg.requireClientAuth {
 				SRV_WAIT_CV
 			} else {
@@ -317,7 +385,10 @@ def TlcpServerHandshake {
 			}
 			let cliHash = self.transcript.Finalize()
 			let expectedCli = try ComputeVerifyData(self.masterSecret.AsSlice(), true, cliHash.AsSlice())
-			if !gm.ConstantTimeEqual(msg.body, expectedCli) {
+			let cliOk = gm.ConstantTimeEqual(msg.body, expectedCli)
+			ZeroizeBytes(expectedCli)
+			if !cliOk {
+				self.Zeroize()
 				return .Err(TlcpError.New(.DecryptFailed, "tlcp: client Finished verify_data mismatch"))
 			}
 			self.transcript.Write(msg.raw)
@@ -330,12 +401,18 @@ def TlcpServerHandshake {
 			let srvHash = self.transcript.Finalize()
 			let srvVerify = try ComputeVerifyData(self.masterSecret.AsSlice(), false, srvHash.AsSlice())
 			let srvFinMsg = try BuildFinishedMessage(srvVerify.AsSlice())
-			var wc = match self.writeCipher {
+			defer {
+				ZeroizeBytes(srvVerify)
+				ZeroizeBytes(srvFinMsg)
+			}
+			ZeroizeAndClear(self.masterSecret)
+			ZeroizeSm3Hasher(var self.transcript)
+			var wc = match self.writeCipherBox[0] {
 				.Some(c) => c
 				.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing server write cipher"))
 			}
 			let srvFinRec = try wc.EncryptRecord(CONTENT_HANDSHAKE, srvFinMsg.AsSlice())
-			self.writeCipher = .Some(wc)
+			self.writeCipherBox.Set(0, .Some(wc))
 			AppendSlice(out, srvFinRec.AsSlice())
 			self.state = SRV_DONE
 			return .Ok(out)
@@ -344,19 +421,27 @@ def TlcpServerHandshake {
 	}
 
 	/// Extracts the established session keys and peer certificates once `IsComplete()` is true.
+	/// Transfers ownership of the ciphers out of the handshake state and wipes remaining secrets.
 	pub fun TakeEstablished(self) -> TlcpSessionState ! TlcpError {
 		if self.state != SRV_DONE {
 			return .Err(TlcpError.New(.Handshake, "tlcp: server handshake not complete"))
 		}
-		let rc = match self.readCipher {
+		let rc = match self.readCipherBox[0] {
 			.Some(c) => c
-			.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing read cipher"))
+			.None => return .Err(TlcpError.New(.Handshake, "tlcp: server session already taken or missing read cipher"))
 		}
-		let wc = match self.writeCipher {
+		let wc = match self.writeCipherBox[0] {
 			.Some(c) => c
-			.None => return .Err(TlcpError.New(.Handshake, "tlcp: missing write cipher"))
+			.None => return .Err(TlcpError.New(.Handshake, "tlcp: server session already taken or missing write cipher"))
 		}
 		let rem = CopyRange(self.wireBuf, self.wireOff[0], self.wireBuf.Len())
+		self.readCipherBox.Set(0, .None)
+		self.writeCipherBox.Set(0, .None)
+		ZeroizeAndClear(self.masterSecret)
+		ZeroizeAndClear(self.hsBuf)
+		self.hsOff.Set(0, 0)
+		ZeroizeAndClear(self.wireBuf)
+		self.wireOff.Set(0, 0)
 		.Ok(TlcpSessionState{
 			suite: self.suite
 			readCipher: rc

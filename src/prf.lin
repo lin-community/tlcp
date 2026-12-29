@@ -14,6 +14,26 @@ pub struct TlcpKeyMaterial {
 	pub serverWriteIv: List[U8]
 }
 
+def TlcpKeyMaterial {
+	/// Securely overwrites all derived MAC keys, SM4 keys, and IVs in place using volatile stores.
+	pub fun Zeroize(var self) {
+		ZeroizeBytes(self.clientMacKey)
+		ZeroizeBytes(self.serverMacKey)
+		ZeroizeBytes(self.clientWriteKey)
+		ZeroizeBytes(self.serverWriteKey)
+		ZeroizeBytes(self.clientWriteIv)
+		ZeroizeBytes(self.serverWriteIv)
+	}
+}
+
+/// Flushes buffered bytes and resets an `Sm3Hasher` state so secret data does not linger.
+fun ZeroizeSm3Hasher(var h: gm.Sm3Hasher) {
+	let zeros = ZeroBytes(64)
+	h.Write(zeros)
+	h.Reset()
+	h = gm.Sm3Hasher.New()
+}
+
 /// Precomputed RFC 2104 HMAC-SM3 inner/outer hasher states to avoid re-hashing the key block.
 struct HmacSm3State {
 	inner: gm.Sm3Hasher
@@ -29,6 +49,11 @@ def HmacSm3State {
 		}
 		let ipad = List[U8].WithCapacity(64)
 		let opad = List[U8].WithCapacity(64)
+		defer {
+			ZeroizeBytes(kBytes)
+			ZeroizeBytes(ipad)
+			ZeroizeBytes(opad)
+		}
 		var i: I64 = 0
 		for i < 64 {
 			let kb = if i < kBytes.Len() { kBytes[i] } else { 0u8 }
@@ -43,13 +68,22 @@ def HmacSm3State {
 		HmacSm3State{ inner: inner; outer: outer }
 	}
 
+	fun Zeroize(var self) {
+		ZeroizeSm3Hasher(var self.inner)
+		ZeroizeSm3Hasher(var self.outer)
+	}
+
 	fun SumOne(self, data: List[U8]) -> List[U8] {
 		var ih = self.inner.Clone()
 		ih.Write(data)
 		let d = ih.Finalize()
+		ih.Reset()
 		var oh = self.outer.Clone()
 		oh.Write(d)
-		oh.Finalize()
+		let out = oh.Finalize()
+		oh.Reset()
+		ZeroizeBytes(d)
+		out
 	}
 
 	fun SumTwo(self, first: List[U8], second: List[U8]) -> List[U8] {
@@ -57,9 +91,13 @@ def HmacSm3State {
 		ih.Write(first)
 		ih.Write(second)
 		let d = ih.Finalize()
+		ih.Reset()
 		var oh = self.outer.Clone()
 		oh.Write(d)
-		oh.Finalize()
+		let out = oh.Finalize()
+		oh.Reset()
+		ZeroizeBytes(d)
+		out
 	}
 }
 
@@ -73,13 +111,19 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 		return .Ok(out)
 	}
 
-	let hmacState = HmacSm3State.New(secret)
+	var hmacState = HmacSm3State.New(secret)
+	defer {
+		hmacState.Zeroize()
+	}
 	let labelBytes = label.Bytes()
 	let fullSeed = List[U8].WithCapacity(labelBytes.Len() + seed.Len())
 	AppendSlice(fullSeed, labelBytes)
 	AppendSlice(fullSeed, seed)
 
 	var a = hmacState.SumOne(fullSeed)
+	defer {
+		ZeroizeBytes(a)
+	}
 	for out.Len() < outLen {
 		let block = hmacState.SumTwo(a, fullSeed)
 		let remain = outLen - out.Len()
@@ -89,8 +133,11 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 			block.Len()
 		}
 		out.AppendSlice(block.AsSlice()[0..take])
+		ZeroizeBytes(block)
 		if out.Len() < outLen {
-			a = hmacState.SumOne(a)
+			let nextA = hmacState.SumOne(a)
+			ZeroizeBytes(a)
+			a = nextA
 		}
 	}
 	.Ok(out)
@@ -136,6 +183,9 @@ pub fun DeriveKeyMaterial(
 		.EccSm4GcmSm3 => {
 			// SM4-GCM: client_key(16) + server_key(16) + client_iv(4) + server_iv(4) = 40 bytes.
 			let kb = try Sm3Prf(masterSecret, "key expansion", seed.AsSlice(), 40)
+			defer {
+				ZeroizeBytes(kb)
+			}
 			let emptyMac: List[U8] = []
 			let emptyMac2: List[U8] = []
 			.Ok(TlcpKeyMaterial{
@@ -150,6 +200,9 @@ pub fun DeriveKeyMaterial(
 		.EccSm4CbcSm3 => {
 			// SM4-CBC-SM3: client_mac(32) + server_mac(32) + client_key(16) + server_key(16) + client_iv(16) + server_iv(16) = 128 bytes.
 			let kb = try Sm3Prf(masterSecret, "key expansion", seed.AsSlice(), 128)
+			defer {
+				ZeroizeBytes(kb)
+			}
 			.Ok(TlcpKeyMaterial{
 				clientMacKey: CopyRange(kb, 0, 32)
 				serverMacKey: CopyRange(kb, 32, 64)

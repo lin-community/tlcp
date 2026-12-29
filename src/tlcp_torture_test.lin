@@ -1,0 +1,1017 @@
+@file:When(BuildTarget.IS_TEST)
+
+import gm
+import std.testing
+
+fun AllZeroBytes(buf: List[U8]) -> Bool {
+	var i: I64 = 0
+	for i < buf.Len() {
+		if buf[i] != 0u8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Builds a valid SM4-CBC record with arbitrary TLS 1.1 padding length `padLen` in `1..=256`.
+fun BuildCustomPaddedCbcRecord(
+	encKey: List[U8],
+	macKey: List[U8],
+	seq: U64,
+	contentType: U8,
+	plaintext: Slice[U8],
+	padLen: I64,
+) -> List[U8] {
+	let aad = List[U8].WithCapacity(13 + plaintext.Len())
+	PushBeU64(aad, seq)
+	aad.Push(contentType)
+	aad.Push(TLCP_VERSION_MAJOR)
+	aad.Push(TLCP_VERSION_MINOR)
+	PushBeU16(aad, plaintext.Len() as U16)
+	AppendSlice(aad, plaintext)
+	let mac = gm.HmacSm3(macKey, aad)
+
+	let padded = List[U8].WithCapacity(plaintext.Len() + 32 + padLen)
+	AppendSlice(padded, plaintext)
+	AppendSlice(padded, mac.AsSlice())
+	let padByte = (padLen - 1) as U8
+	var p: I64 = 0
+	for p < padLen {
+		padded.Push(padByte)
+		p += 1
+	}
+
+	let sm4 = match gm.Sm4Cipher.New(encKey) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let iv = ZeroBytes(16)
+	var i: I64 = 0
+	for i < 16 {
+		iv.Set(i, (0xA0 + i) as U8)
+		i += 1
+	}
+	let fragLen = 16 + padded.Len()
+	let out = List[U8].WithCapacity(5 + fragLen)
+	out.Push(contentType)
+	out.Push(TLCP_VERSION_MAJOR)
+	out.Push(TLCP_VERSION_MINOR)
+	PushBeU16(out, fragLen as U16)
+	AppendSlice(out, iv.AsSlice())
+	var prev = iv
+	var off: I64 = 0
+	for off < padded.Len() {
+		let xored = ZeroBytes(16)
+		var j: I64 = 0
+		for j < 16 {
+			xored.Set(j, padded[off + j] ^ prev[j])
+			j += 1
+		}
+		let blk = match sm4.EncryptBlock(xored) {
+			.Ok(b) => b
+			.Err(e) => panic e.ToString()
+		}
+		AppendSlice(out, blk.AsSlice())
+		prev = blk
+		off += 16
+	}
+	out
+}
+
+@Test
+fun TestDualCertKeyUsageWireRejectionServerAndMtls(t: ^testing.Test) {
+	let pki = BuildTestPki(0x71u8)
+	let nowSec: I64 = 1790000000
+	let emptySid: List[U8] = []
+	let srvRand = ZeroBytes(32)
+	srvRand.Set(0, 0x55u8)
+
+	// 1. Rogue server sends wrong KeyUsage dual-cert pairs over the wire to TlcpClientHandshake:
+	//    (a) swapped [enc, sign], (b) two signing [sign, sign], (c) two encryption [enc, enc].
+	let badServerChains: List[List[List[U8]]] = [
+		[pki.srvEncCertDer, pki.srvSignCertDer],
+		[pki.srvSignCertDer, pki.srvSignCertDer],
+		[pki.srvEncCertDer, pki.srvEncCertDer],
+	]
+	var ci: I64 = 0
+	for ci < badServerChains.Len() {
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: [.EccSm4GcmSm3]
+			insecureSkipVerify: true
+		}
+		var cli = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		_ = match cli.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let shMsg = match BuildServerHello(srvRand.AsSlice(), emptySid.AsSlice(), .EccSm4GcmSm3) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		let certMsg = BuildCertificateMessage(badServerChains[ci])
+		let shRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, shMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let certRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, certMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let wire = List[U8].WithCapacity(shRec.Len() + certRec.Len())
+		AppendSlice(wire, shRec.AsSlice())
+		AppendSlice(wire, certRec.AsSlice())
+		match cli.Feed(wire.AsSlice()) {
+			.Ok(_) => t.Assert(false, "client must reject rogue server wrong KeyUsage chain #" + ci.ToString())
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+		}
+		ci += 1
+	}
+
+	// 2. Rogue mTLS client sends wrong KeyUsage dual-cert pairs over the wire to TlcpServerHandshake.
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	let badClientChains: List[List[List[U8]]] = [
+		[pki.cliEncCertDer, pki.cliSignCertDer],
+		[pki.cliSignCertDer, pki.cliSignCertDer],
+		[pki.cliEncCertDer, pki.cliEncCertDer],
+	]
+	var mi: I64 = 0
+	for mi < badClientChains.Len() {
+		var srv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let cliRand = ZeroBytes(32)
+		cliRand.Set(0, (0x10 + mi) as U8)
+		let chMsg = match BuildClientHello(cliRand.AsSlice(), emptySid.AsSlice(), [.EccSm4GcmSm3], "tlcp.example.com") {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		let chRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, chMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		_ = match srv.Feed(chRec.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let badCliCertMsg = BuildCertificateMessage(badClientChains[mi])
+		let badCliCertRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, badCliCertMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		match srv.Feed(badCliCertRec.AsSlice()) {
+			.Ok(_) => t.Assert(false, "server must reject mTLS client wrong KeyUsage chain #" + mi.ToString())
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+		}
+		mi += 1
+	}
+
+	// 3. Misconfigured client with swapped mTLS dual certs rejects in BuildClientFlight with KeyUsageMismatch.
+	let badCliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		clientSignCertDer: pki.cliEncCertDer
+		clientSignKey: pki.cliEncKey
+		clientEncCertDer: pki.cliSignCertDer
+		clientEncKey: pki.cliSignKey
+	}
+	var badCli = match TlcpClientHandshake.NewAt(badCliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var goodSrv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch = match badCli.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf = match goodSrv.Feed(ch.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	match badCli.Feed(sf.AsSlice()) {
+		.Ok(_) => t.Assert(false, "client with swapped mTLS certs must reject")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+}
+
+@Test
+fun TestTamperedFinishedVerifyDataAndCertVerify(t: ^testing.Test) {
+	let pki = BuildTestPki(0x7Du8)
+	let nowSec: I64 = 1790000000
+
+	// Test validly encrypted Finished with 1-bit flipped verify_data on BOTH GCM and CBC, BOTH directions!
+	let suites: List[TlcpSuite] = [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	var si: I64 = 0
+	for si < suites.Len() {
+		let suite = suites[si]
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: [suite]
+		}
+		let srvCfg = TlcpServerConfig{
+			signCertDer: pki.srvSignCertDer
+			signKey: pki.srvSignKey
+			encCertDer: pki.srvEncCertDer
+			encKey: pki.srvEncKey
+			suites: [suite]
+		}
+
+		// A. Validly encrypted Client Finished with 1-bit flipped verify_data -> server rejects verify_data!
+		var cliA = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvA = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chA = match cliA.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfA = match srvA.Feed(chA.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfA = match cliA.Feed(sfA.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		// Feed ClientKeyExchange + ChangeCipherSpec records (first 2 records of cfA) to server,
+		// then replace Client Finished with a validly-encrypted Finished whose verify_data has 1 bit flipped.
+		let r0Len = 5 + ReadBeU16(cfA.AsSlice(), 3) as I64
+		let r1Len = 5 + ReadBeU16(cfA.AsSlice(), r0Len + 3) as I64
+		_ = match srvA.Feed(cfA.AsSlice()[0..r0Len + r1Len]) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cliHash = srvA.transcript.Finalize()
+		let realVerify = match ComputeVerifyData(srvA.masterSecret.AsSlice(), true, cliHash.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		realVerify.Set(0, realVerify[0] ^ 0x01u8)
+		let badFinMsg = match BuildFinishedMessage(realVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		var fakeCliWrite = match DeriveKeyMaterial(suite, srvA.masterSecret.AsSlice(), srvA.clientRandom.AsSlice(), srvA.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let badCliFinRec = match fakeCliWrite.EncryptRecord(CONTENT_HANDSHAKE, badFinMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		match srvA.Feed(badCliFinRec.AsSlice()) {
+			.Ok(_) => t.Assert(false, "server must reject 1-bit flipped Client Finished verify_data")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Assert(e.message.Contains("verify_data mismatch"), "expected verify_data mismatch, got: " + e.message)
+			}
+		}
+		t.Equal(srvA.masterSecret.Len(), 0)
+
+		// B. Validly encrypted Server Finished with 1-bit flipped verify_data -> client rejects verify_data!
+		var cliB = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvB = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chB = match cliB.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfB = match srvB.Feed(chB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfB = match cliB.Feed(sfB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sFinB = match srvB.Feed(cfB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		// Feed server CCS only, then send validly encrypted Server Finished with 1-bit flipped verify_data.
+		let ccsLen = 5 + ReadBeU16(sFinB.AsSlice(), 3) as I64
+		let srvHash = cliB.transcript.Finalize()
+		let realSrvVerify = match ComputeVerifyData(cliB.masterSecret.AsSlice(), false, srvHash.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		realSrvVerify.Set(11, realSrvVerify[11] ^ 0x01u8)
+		let badSrvFinMsg = match BuildFinishedMessage(realSrvVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		var fakeSrvWrite = match DeriveKeyMaterial(suite, cliB.masterSecret.AsSlice(), cliB.clientRandom.AsSlice(), cliB.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let badSrvFinRec = match fakeSrvWrite.EncryptRecord(CONTENT_HANDSHAKE, badSrvFinMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let combined = List[U8].WithCapacity(ccsLen + badSrvFinRec.Len())
+		AppendSlice(combined, sFinB.AsSlice()[0..ccsLen])
+		AppendSlice(combined, badSrvFinRec.AsSlice())
+		match cliB.Feed(combined.AsSlice()) {
+			.Ok(_) => t.Assert(false, "client must reject 1-bit flipped Server Finished verify_data")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Assert(e.message.Contains("verify_data mismatch"), "expected verify_data mismatch, got: " + e.message)
+			}
+		}
+		t.Equal(cliB.masterSecret.Len(), 0)
+
+		// C. Valid Server Finished with trailing handshake byte packed in same record -> Protocol error.
+		var cliC = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvC = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chC = match cliC.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfC = match srvC.Feed(chC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfC = match cliC.Feed(sfC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sFinC = match srvC.Feed(cfC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let ccsLenC = 5 + ReadBeU16(sFinC.AsSlice(), 3) as I64
+		let srvHashC = cliC.transcript.Finalize()
+		let validSrvVerify = match ComputeVerifyData(cliC.masterSecret.AsSlice(), false, srvHashC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let finWithTrailing = match BuildFinishedMessage(validSrvVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		finWithTrailing.Push(0xFFu8)
+		var fakeSrvWriteC = match DeriveKeyMaterial(suite, cliC.masterSecret.AsSlice(), cliC.clientRandom.AsSlice(), cliC.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let trailRec = match fakeSrvWriteC.EncryptRecord(CONTENT_HANDSHAKE, finWithTrailing.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let combinedC = List[U8].WithCapacity(ccsLenC + trailRec.Len())
+		AppendSlice(combinedC, sFinC.AsSlice()[0..ccsLenC])
+		AppendSlice(combinedC, trailRec.AsSlice())
+		match cliC.Feed(combinedC.AsSlice()) {
+			.Ok(_) => t.Assert(false, "trailing bytes after Finished must fail")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+		}
+
+		si += 1
+	}
+
+	// D. Tampered mTLS CertificateVerify SM2 signature -> server rejects with Handshake.
+	let cliMtlsCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		clientSignCertDer: pki.cliSignCertDer
+		clientSignKey: pki.cliSignKey
+		clientEncCertDer: pki.cliEncCertDer
+		clientEncKey: pki.cliEncKey
+	}
+	let srvMtlsCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	var cliM = match TlcpClientHandshake.NewAt(cliMtlsCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srvM = match TlcpServerHandshake.NewAt(srvMtlsCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let chM = match cliM.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sfM = match srvM.Feed(chM.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cfM = match cliM.Feed(sfM.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Records in cfM: [0]=ClientCert, [1]=ClientKeyExchange, [2]=CertificateVerify, [3]=CCS, [4]=Finished.
+	let off0 = 5 + ReadBeU16(cfM.AsSlice(), 3) as I64
+	let off1 = off0 + 5 + ReadBeU16(cfM.AsSlice(), off0 + 3) as I64
+	let cvRecLen = ReadBeU16(cfM.AsSlice(), off1 + 3) as I64
+	let badCfM = CopyRange(cfM, 0, cfM.Len())
+	let flipPos = off1 + 5 + cvRecLen - 2
+	badCfM.Set(flipPos, badCfM[flipPos] ^ 0x01u8)
+	match srvM.Feed(badCfM.AsSlice()) {
+		.Ok(_) => t.Assert(false, "tampered mTLS CertificateVerify signature must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+}
+
+@Test
+fun TestOneBitFlipGcmAndCbcPaddingOracleTorture(t: ^testing.Test) {
+	let key = ZeroBytes(16)
+	let macKey = ZeroBytes(32)
+	let iv4 = ZeroBytes(4)
+	var i: I64 = 0
+	for i < 16 {
+		key.Set(i, (0x21 + i * 3) as U8)
+		i += 1
+	}
+	i = 0
+	for i < 32 {
+		macKey.Set(i, (0x51 + i * 5) as U8)
+		i += 1
+	}
+	iv4.Set(0, 0xCAu8)
+	iv4.Set(3, 0xFEu8)
+	let limits = TlcpLimits.Default()
+	let msg = gm.StringToBytes("TLCP-1.1-exhaustive-1bit-flip-torture-payload!")
+
+	// 1. Exhaustive 1-bit flip across EVERY byte of a GCM fragment (nonce + ciphertext + tag).
+	var gEnc = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let gRec = match gEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	var pos: I64 = 5
+	for pos < gRec.Len() {
+		let bad = CopyRange(gRec, 0, gRec.Len())
+		bad.Set(pos, bad[pos] ^ 0x01u8)
+		var gDec = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match gDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bad.AsSlice()[5..bad.Len()]) {
+			.Ok(_) => t.Assert(false, "GCM 1-bit flip at byte " + pos.ToString() + " must fail")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Equal(e.message, "tlcp: bad record mac")
+			}
+		}
+		pos += 1
+	}
+
+	// 2. Exhaustive 1-bit flip across EVERY byte of a CBC fragment (IV + ciphertext + MAC + padding).
+	var cEnc = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let cRec = match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	pos = 5
+	for pos < cRec.Len() {
+		let bad = CopyRange(cRec, 0, cRec.Len())
+		bad.Set(pos, bad[pos] ^ 0x01u8)
+		var cDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bad.AsSlice()[5..bad.Len()]) {
+			.Ok(_) => t.Assert(false, "CBC 1-bit flip at byte " + pos.ToString() + " must fail")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Equal(e.message, "tlcp: bad record mac")
+			}
+		}
+		pos += 1
+	}
+
+	// 3. Multi-block TLS 1.1 CBC padding acceptance (32B, 128B, 256B padding) + 1-bit flip in first/mid/last pad byte.
+	let padLens: List[I64] = [32, 128, 256]
+	let shortPt = gm.StringToBytes("0123456789abcdef") // 16 bytes -> + 32 MAC = 48 (multiple of 16)
+	var pi: I64 = 0
+	for pi < padLens.Len() {
+		let pl = padLens[pi]
+		let customRec = BuildCustomPaddedCbcRecord(key, macKey, 0u64, CONTENT_APPLICATION_DATA, shortPt.AsSlice(), pl)
+		var decOk = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		let plain = match decOk.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, customRec.AsSlice()[5..customRec.Len()]) {
+			.Ok(p) => p
+			.Err(e) => panic ("multi-block padLen=" + pl.ToString() + " should pass: " + e.ToString())
+		}
+		t.Assert(gm.ConstantTimeEqual(shortPt, plain), "multi-block padded CBC plaintext mismatch")
+
+		// Flip 1 bit in penultimate ciphertext block affecting first, middle, and final padding bytes.
+		let padFlips: List[I64] = [
+			customRec.Len() - 16 - pl, customRec.Len() - 16 - pl / 2, customRec.Len() - 17,
+		]
+		var fi: I64 = 0
+		for fi < padFlips.Len() {
+			let bad = CopyRange(customRec, 0, customRec.Len())
+			let fp = padFlips[fi]
+			bad.Set(fp, bad[fp] ^ 0x01u8)
+			var decBad = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			match decBad.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bad.AsSlice()[5..bad.Len()]) {
+				.Ok(_) => t.Assert(false, "tampered multi-block padding must fail")
+				.Err(e) => {
+					t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+					t.Equal(e.message, "tlcp: bad record mac")
+				}
+			}
+			fi += 1
+		}
+		pi += 1
+	}
+
+	// 4. Short 64-byte CBC fragment whose decrypted last byte is 0xFF (totalPad = 256 > plainLen - 32 = 16)
+	//    must return uniform DecryptFailed without panic or OOB.
+	let sm4 = match gm.Sm4Cipher.New(key) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let badPlain = ZeroBytes(48)
+	badPlain.Set(47, 0xFFu8)
+	let bogusFrag = ZeroBytes(64)
+	var bOff: I64 = 0
+	for bOff < 48 {
+		let blk = match sm4.EncryptBlock(CopyRange(badPlain, bOff, bOff + 16)) {
+			.Ok(b) => b
+			.Err(e) => panic e.ToString()
+		}
+		var bj: I64 = 0
+		for bj < 16 {
+			bogusFrag.Set(16 + bOff + bj, blk[bj])
+			bj += 1
+		}
+		bOff += 16
+	}
+	var decOversizedPad = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	match decOversizedPad.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, bogusFrag.AsSlice()) {
+		.Ok(_) => t.Assert(false, "oversized padByte=0xFF on 64B CBC fragment must fail")
+		.Err(e) => {
+			t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+			t.Equal(e.message, "tlcp: bad record mac")
+		}
+	}
+}
+
+@Test
+fun TestTruncatedOversizedRecordsAndSuiteVersionDowngrade(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x88u8)
+	let nowSec: I64 = 1790000000
+	let limits = TlcpLimits.Default()
+	let key = ZeroBytes(16)
+	let macKey = ZeroBytes(32)
+	let iv4 = ZeroBytes(4)
+
+	// 1. Truncated record headers (0..4 bytes) and partial record payloads return hasRecord = false.
+	var hdrLen: I64 = 0
+	for hdrLen < 5 {
+		let partial = ZeroBytes(hdrLen)
+		let step = match TryParseRecord(partial.AsSlice(), 0, limits) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		t.Assert(!step.hasRecord, "short header must wait for more bytes")
+		hdrLen += 1
+	}
+	let partialBody: List[U8] = [CONTENT_HANDSHAKE, 0x01u8, 0x01u8, 0x00u8, 0x10u8, 0x01u8, 0x02u8]
+	let pStep = match TryParseRecord(partialBody.AsSlice(), 0, limits) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(!pStep.hasRecord, "truncated record body must wait for more bytes")
+
+	// 2. Truncated GCM (< 24B) & CBC (< 64B or non-multiple of 16) fragments rejected with DecryptFailed.
+	let badGcmLens: List[I64] = [0, 7, 8, 23]
+	var gi: I64 = 0
+	for gi < badGcmLens.Len() {
+		var gDec = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match gDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, ZeroBytes(badGcmLens[gi]).AsSlice()) {
+			.Ok(_) => t.Assert(false, "truncated GCM fragment must fail")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+		}
+		gi += 1
+	}
+	let badCbcLens: List[I64] = [0, 16, 48, 63, 65, 79]
+	var bi: I64 = 0
+	for bi < badCbcLens.Len() {
+		var cDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, key, macKey, ZeroBytes(16), limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, ZeroBytes(badCbcLens[bi]).AsSlice()) {
+			.Ok(_) => t.Assert(false, "truncated/misaligned CBC fragment must fail")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+		}
+		bi += 1
+	}
+
+	// 3. Oversized plaintext handshake record (16385B, <= 18432B ciphertext limit) rejected with LimitExceeded,
+	//    and empty 0-byte handshake fragment rejected with Protocol.
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+	}
+	var srvOversize = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let bigPlainRec = List[U8].WithCapacity(5 + 16385)
+	bigPlainRec.Push(CONTENT_HANDSHAKE)
+	bigPlainRec.Push(TLCP_VERSION_MAJOR)
+	bigPlainRec.Push(TLCP_VERSION_MINOR)
+	PushBeU16(bigPlainRec, 16385u16)
+	AppendSlice(bigPlainRec, ZeroBytes(16385).AsSlice())
+	match srvOversize.Feed(bigPlainRec.AsSlice()) {
+		.Ok(_) => t.Assert(false, "16385B plaintext handshake record must fail LimitExceeded")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+
+	var srvEmptyHs = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let emptyHsRec: List[U8] = [CONTENT_HANDSHAKE, 0x01u8, 0x01u8, 0x00u8, 0x00u8]
+	match srvEmptyHs.Feed(emptyHsRec.AsSlice()) {
+		.Ok(_) => t.Assert(false, "0-byte handshake fragment must fail Protocol")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+
+	// 4. Oversized GCM plaintext length (8B nonce + 16385B pt + 16B tag = 16409B) -> LimitExceeded.
+	var gDecBig = match TlcpRecordCipher.New(.EccSm4GcmSm3, key, [], iv4, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	match gDecBig.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, ZeroBytes(16409).AsSlice()) {
+		.Ok(_) => t.Assert(false, "GCM record with >16384B plaintext must fail LimitExceeded")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+	match gDecBig.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, ZeroBytes(18433).AsSlice()) {
+		.Ok(_) => t.Assert(false, "record >18432B ciphertext must fail LimitExceeded")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.LimitExceeded)
+	}
+
+	// 5. Cipher suite downgrade attacks:
+	//    (a) Unsupported non-TLCP cipher suite (0x002F, 0xC02F, 0x0000) in ServerHello.
+	let rnd = ZeroBytes(32)
+	let emptySid: List[U8] = []
+	let goodSh = match BuildServerHello(rnd.AsSlice(), emptySid.AsSlice(), .EccSm4GcmSm3) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let badSuites: List[U16] = [0x0000u16, 0x002Fu16, 0xC02Fu16, 0xE011u16]
+	var bsi: I64 = 0
+	for bsi < badSuites.Len() {
+		let shBody = CopyRange(goodSh, 4, goodSh.Len())
+		shBody.Set(35, ((badSuites[bsi] >> 8) & 0xFFu16) as U8)
+		shBody.Set(36, (badSuites[bsi] & 0xFFu16) as U8)
+		match ParseServerHello(shBody.AsSlice()) {
+			.Ok(_) => t.Assert(false, "unsupported ServerHello suite must fail")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+		}
+		bsi += 1
+	}
+
+	//    (b) Server selects unoffered suite (client offers ONLY GCM, server forces CBC).
+	let cliGcmOnly = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	var cliNoDowngrade = match TlcpClientHandshake.NewAt(cliGcmOnly, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	_ = match cliNoDowngrade.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cbcShMsg = match BuildServerHello(rnd.AsSlice(), emptySid.AsSlice(), .EccSm4CbcSm3) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let cbcShRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, cbcShMsg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	match cliNoDowngrade.Feed(cbcShRec.AsSlice()) {
+		.Ok(_) => t.Assert(false, "unoffered suite downgrade from GCM to CBC must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+
+	//    (c) Client offers only non-TLCP suites -> server rejects with Handshake.
+	let goodCh = match BuildClientHello(rnd.AsSlice(), emptySid.AsSlice(), [.EccSm4GcmSm3], "tlcp.example.com") {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let badCh = CopyRange(goodCh, 0, goodCh.Len())
+	// Cipher suite code sits at offset 4(hs hdr) + 2(ver) + 32(rand) + 1(sidLen=0) + 2(csLen) = 41.
+	badCh.Set(41, 0x00u8)
+	badCh.Set(42, 0x2Fu8)
+	let badChRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, badCh.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	var srvNoSuite = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	match srvNoSuite.Feed(badChRec.AsSlice()) {
+		.Ok(_) => t.Assert(false, "ClientHello with only non-TLCP suite must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+
+	//    (d) Malformed trailing bytes in ServerHello rejected with Protocol.
+	let trailSh = CopyRange(goodSh, 4, goodSh.Len())
+	trailSh.Push(0x99u8)
+	match ParseServerHello(trailSh.AsSlice()) {
+		.Ok(_) => t.Assert(false, "ServerHello with 1 trailing garbage byte must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+
+	// 6. Encrypted Alert after CCS is properly decrypted & authenticated, and tampered encrypted Alert fails DecryptFailed.
+	let cliAlertCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	var cliAl = match TlcpClientHandshake.NewAt(cliAlertCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srvAl = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let chAl = match cliAl.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sfAl = match srvAl.Feed(chAl.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cfAl = match cliAl.Feed(sfAl.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Feed ClientKeyExchange + CCS, then send a validly encrypted fatal alert.
+	let r0 = 5 + ReadBeU16(cfAl.AsSlice(), 3) as I64
+	let r1 = 5 + ReadBeU16(cfAl.AsSlice(), r0 + 3) as I64
+	_ = match srvAl.Feed(cfAl.AsSlice()[0..r0 + r1]) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	var fakeCliAlert = match DeriveKeyMaterial(
+		.EccSm4GcmSm3,
+		srvAl.masterSecret.AsSlice(),
+		srvAl.clientRandom.AsSlice(),
+		srvAl.serverRandom.AsSlice(),
+	) {
+		.Ok(km) => match TlcpRecordCipher.New(.EccSm4GcmSm3, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, limits) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		.Err(e) => panic e.ToString()
+	}
+	let alertBody: List[U8] = [ALERT_FATAL, ALERT_HANDSHAKE_FAILURE]
+	let encAlert = match fakeCliAlert.EncryptRecord(CONTENT_ALERT, alertBody.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	match srvAl.Feed(encAlert.AsSlice()) {
+		.Ok(_) => t.Assert(false, "encrypted fatal alert must abort handshake")
+		.Err(e) => {
+			t.Equal(e.kind, TlcpErrorKind.Protocol)
+			t.Assert(
+				e.message.Contains("handshake_failure"),
+				"expected decrypted handshake_failure alert, got: " + e.message,
+			)
+		}
+	}
+	t.Equal(srvAl.masterSecret.Len(), 0)
+}
+
+@Test
+fun TestSecretZeroizationLifecycle(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x9Au8)
+	let nowSec: I64 = 1790000000
+	let limits = TlcpLimits.Default()
+
+	// 1. TlcpKeyMaterial.Zeroize() overwrites all derived keys/IVs in place with zeros,
+	//    and does NOT corrupt ciphers created earlier (defensive key copy).
+	let pms = ZeroBytes(48)
+	pms.Set(0, 0x01u8)
+	pms.Set(1, 0x01u8)
+	pms.Set(47, 0xA5u8)
+	let cRand = ZeroBytes(32)
+	let sRand = ZeroBytes(32)
+	cRand.Set(0, 0x11u8)
+	sRand.Set(0, 0x22u8)
+	let ms = match DeriveMasterSecret(pms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	var km = match DeriveKeyMaterial(.EccSm4CbcSm3, ms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	var cEnc = match TlcpRecordCipher.New(.EccSm4CbcSm3, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var cDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(!AllZeroBytes(km.clientWriteKey), "derived key must be non-zero before Zeroize")
+	km.Zeroize()
+	t.Assert(AllZeroBytes(km.clientMacKey), "clientMacKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverMacKey), "serverMacKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.clientWriteKey), "clientWriteKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverWriteKey), "serverWriteKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.clientWriteIv), "clientWriteIv must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverWriteIv), "serverWriteIv must be all-zero after Zeroize")
+
+	// Live ciphers must still round-trip after km.Zeroize().
+	let msg = gm.StringToBytes("isolated-cipher-keys")
+	let rec = match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let dec = match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, rec.AsSlice()[5..rec.Len()]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(gm.ConstantTimeEqual(msg, dec), "defensively copied cipher keys must survive km.Zeroize()")
+
+	// 2. TlcpRecordCipher.Zeroize() wipes keys, marks IsZeroized(), and blocks further use.
+	cEnc.Zeroize()
+	cDec.Zeroize()
+	t.Assert(cEnc.IsZeroized(), "cEnc must report IsZeroized() == true")
+	t.Equal(cEnc.encKey.Len(), 0)
+	t.Equal(cEnc.macKey.Len(), 0)
+	t.Equal(cEnc.implicitIv.Len(), 0)
+	t.Assert(cEnc.hmacState.IsNone(), "hmacState must be cleared on Zeroize")
+	match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(_) => t.Assert(false, "EncryptRecord on zeroized cipher must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+	match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, rec.AsSlice()[5..rec.Len()]) {
+		.Ok(_) => t.Assert(false, "DecryptRecord on zeroized cipher must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+
+	// 3. Full Sans-IO handshake lifecycle: no dangling secrets after completion & TakeEstablished().
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+	}
+	var cli = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch = match cli.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf = match srv.Feed(ch.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Server signing key is already zeroized immediately after ServerKeyExchange!
+	t.Assert(
+		AllZeroBytes(srv.signPriv.ToBytes()),
+		"server signPriv must be zeroized immediately after ServerKeyExchange",
+	)
+	let cf = match cli.Feed(sf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sFin = match srv.Feed(cf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Server encryption key & masterSecret are already zeroized on SRV_DONE!
+	t.Assert(AllZeroBytes(srv.encPriv.ToBytes()), "server encPriv must be zeroized after ClientKeyExchange")
+	t.Equal(srv.masterSecret.Len(), 0)
+	_ = match cli.Feed(sFin.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Client masterSecret is already zeroized on CLI_DONE!
+	t.Equal(cli.masterSecret.Len(), 0)
+
+	var cSess = match cli.TakeEstablished() {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	var sSess = match srv.TakeEstablished() {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	// No dangling ciphers remain in handshake structs, and second TakeEstablished fails.
+	t.Assert(cli.readCipherBox[0].IsNone(), "cli.readCipherBox must be cleared after TakeEstablished")
+	t.Assert(cli.writeCipherBox[0].IsNone(), "cli.writeCipherBox must be cleared after TakeEstablished")
+	t.Assert(srv.readCipherBox[0].IsNone(), "srv.readCipherBox must be cleared after TakeEstablished")
+	t.Assert(srv.writeCipherBox[0].IsNone(), "srv.writeCipherBox must be cleared after TakeEstablished")
+	match cli.TakeEstablished() {
+		.Ok(_) => t.Assert(false, "second cli.TakeEstablished() must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+	match srv.TakeEstablished() {
+		.Ok(_) => t.Assert(false, "second srv.TakeEstablished() must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+
+	// Session state Zeroize() wipes both ciphers.
+	cSess.Zeroize()
+	sSess.Zeroize()
+	t.Assert(cSess.readCipher.IsZeroized(), "cSess.readCipher must be zeroized")
+	t.Assert(cSess.writeCipher.IsZeroized(), "cSess.writeCipher must be zeroized")
+	t.Assert(sSess.readCipher.IsZeroized(), "sSess.readCipher must be zeroized")
+	t.Assert(sSess.writeCipher.IsZeroized(), "sSess.writeCipher must be zeroized")
+	ZeroizeBytes(ms)
+	ZeroizeBytes(pms)
+	t.Assert(AllZeroBytes(ms), "masterSecret local buffer must be zeroized")
+	t.Assert(AllZeroBytes(pms), "pms local buffer must be zeroized")
+}
