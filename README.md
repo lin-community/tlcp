@@ -1,12 +1,14 @@
 # tlcp
 
-Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`SM2`/`SM3`/`SM4`) and `lin-community/asn1` (strict DER & X.509 v3).
+English | [简体中文](README.zh-CN.md)
 
-- Requires **Lin `>=0.20.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
+Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`>=0.3.0`, `SM2`/`SM3`/`SM4`) and `lin-community/asn1` (`>=0.1.0`, strict DER & X.509 v3).
+
+- Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
 - Pure Lin (zero FFI, zero `unsafe`, pure registry transitive dependencies)
 - Dual-certificate suites: **`ECC_SM4_GCM_SM3` (`0xE053`)** and **`ECC_SM4_CBC_SM3` (`0xE013`)**
 - Optional mutual authentication (**mTLS**) with dual client certificates (signing + encryption)
-- **Sans-IO** handshake & record state machines (`TlcpClientHandshake`, `TlcpServerHandshake`, `TlcpRecordCipher`) + target-gated (`BuildTarget.HAS_NET`) `TlcpClient`, `TlcpServer`, and `TlcpStream`
+- **Sans-IO** handshake & record state machines (`TlcpClientHandshake`, `TlcpServerHandshake`, `TlcpRecordCipher` with precomputed HMAC-SM3 states, reusable record scratch buffers, pinned constant-time CBC pass, and bulk byte ops) + target-gated (`BuildTarget.HAS_NET`) `TlcpClient`, `TlcpServer`, and `TlcpStream` (`std.rand.Bytes` and `net.ConnectConfig`)
 
 ## Installation
 
@@ -14,7 +16,7 @@ Add `tlcp` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/tlcp" = ">=0.1.0"
+"lin-community/tlcp" = "0.1.4"
 ```
 
 ## Quick Start
@@ -103,7 +105,7 @@ let raw = tlcp.Sm2Asn1DerToRawC1C3C2(cipherDer.AsSlice())
 
 ## Performance Baselines
 
-Measured with isolated `lin bench 0.20.2` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`):
+Historical baseline measured with isolated `lin bench 0.20.2` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`); current package requires Lin `>=0.22.0`:
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -129,7 +131,7 @@ lin test --no-cache --race -v .
 
 ## Known Limitations
 
-- Session resumption tickets, OCSP Stapling, and `ECDHE_SM4_*` (`0xE051`/`0xE011`) suites are not yet included (`gm@0.1.7` does not yet export SM2-ECDH; planned after `gm@0.2.0`). Peers must support GM/T 0024-2014 dual-certificate `ECC_SM4_*` suites.
+- Session resumption tickets, OCSP Stapling, and `ECDHE_SM4_*` (`0xE051`/`0xE011`) suites are not yet included in this release. Peers must support GM/T 0024-2014 dual-certificate `ECC_SM4_*` suites.
 - **Security & Compliance Disclaimer**: This package is an unaudited open-source implementation and has **NOT** obtained OSCCA / Chinese Commercial Cryptography certification (国家密码管理局商用密码认证 / 商密检测). It is intended strictly for protocol interoperability testing, education, research, and prototyping, and **MUST NOT** be used directly as a substitute for certified cryptographic modules in legally regulated cryptographic assessment (密评) production environments.
 
 ## License

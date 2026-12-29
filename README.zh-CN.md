@@ -1,12 +1,14 @@
 # tlcp
 
-纯 Lin 实现的 **GM/T 0024-2014 TLCP 1.1（`0x0101`）** 国密双证书（签名证 + 加密证）传输层安全协议库，基于 `lin-community/gm`（`SM2`/`SM3`/`SM4`）与 `lin-community/asn1`（严格 DER 与 X.509 v3）。
+[English](README.md) | 简体中文
 
-- 最低要求：**Lin `>=0.20.0`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
+纯 Lin 实现的 **GM/T 0024-2014 TLCP 1.1（`0x0101`）** 国密双证书（签名证 + 加密证）传输层安全协议库，基于 `lin-community/gm`（`>=0.3.0`，`SM2`/`SM3`/`SM4`）与 `lin-community/asn1`（`>=0.1.0`，严格 DER 与 X.509 v3）。
+
+- 最低要求：**Lin `>=0.22.0`**（[`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin)）
 - 纯 Lin 实现（零 FFI、零 `unsafe`，传递依赖全部为纯 Lin 注册表包）
 - 支持双证书密码套件：**`ECC_SM4_GCM_SM3`（`0xE053`）** 与 **`ECC_SM4_CBC_SM3`（`0xE013`）**
 - 支持可选双向认证（**mTLS**，客户端双证书签名证 + 加密证）
-- **Sans-IO** 握手与记录层状态机（`TlcpClientHandshake`、`TlcpServerHandshake`、`TlcpRecordCipher`）+ `@file:When(BuildTarget.HAS_NET)` 网络流层（`TlcpClient`、`TlcpServer`、`TlcpStream`）
+- **Sans-IO** 握手与记录层状态机（`TlcpClientHandshake`、`TlcpServerHandshake`、`TlcpRecordCipher`，内置预计算 HMAC-SM3 状态、记录缓冲复用、固定指针恒定时间 CBC 校验与批量字节操作）+ `@file:When(BuildTarget.HAS_NET)` 网络流层（`TlcpClient`、`TlcpServer`、`TlcpStream`，已迁移至 `std.rand.Bytes` 与 `net.ConnectConfig`）
 
 ## 安装
 
@@ -14,7 +16,7 @@
 
 ```toml
 [dependencies]
-"lin-community/tlcp" = ">=0.1.0"
+"lin-community/tlcp" = "0.1.4"
 ```
 
 ## 快速上手
@@ -103,7 +105,7 @@ let raw = tlcp.Sm2Asn1DerToRawC1C3C2(cipherDer.AsSlice())
 
 ## Performance Baselines
 
-在隔离官方 `lin bench 0.20.2`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`）下实测：
+以下为隔离官方 `lin bench 0.20.2`（`aarch64-macos`，`samples=5, warmup=50ms, time=200ms`）下的历史基线数据；当前版本要求 Lin `>=0.22.0`：
 
 | 基准测试 | Median | +/- | Mean | 吞吐量 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -129,7 +131,7 @@ lin test --no-cache --race -v .
 
 ## Known Limitations
 
-- 暂不含会话复用 tickets、OCSP Stapling 及 `ECDHE_SM4_*`（`0xE051`/`0xE011`）套件（因 `gm@0.1.7` 尚无 SM2-ECDH 导出，待 `gm@0.2.0` 后补充）；通信对端须支持符合 GM/T 0024-2014 的国密双证书 `ECC_SM4_*` 套件。
+- 暂不含会话复用 tickets、OCSP Stapling 及 `ECDHE_SM4_*`（`0xE051`/`0xE011`）套件；通信对端须支持符合 GM/T 0024-2014 的国密双证书 `ECC_SM4_*` 套件。
 - **安全与合规免责声明**：本包为未经第三方安全审计的开源实现，**未获国家密码管理局商用密码认证（OSCCA / 商密检测）**；仅适用于协议互通、教学研究与原型验证，严禁直接替代持证密码模块用于法定密评生产场景。
 
 ## 许可证
