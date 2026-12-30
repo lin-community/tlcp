@@ -1,0 +1,385 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestDualCertKeyUsageWireRejectionServerAndMtls(t: ^testing.Test) {
+	let pki = BuildTestPki(0x71u8)
+	let nowSec: I64 = 1790000000
+	let emptySid: List[U8] = []
+	let srvRand = ZeroBytes(32)
+	srvRand.Set(0, 0x55u8)
+
+	// 1. Rogue server sends wrong KeyUsage dual-cert pairs over the wire to TlcpClientHandshake:
+	//    (a) swapped [enc, sign], (b) two signing [sign, sign], (c) two encryption [enc, enc].
+	let badServerChains: List[List[List[U8]]] = [
+		[pki.srvEncCertDer, pki.srvSignCertDer],
+		[pki.srvSignCertDer, pki.srvSignCertDer],
+		[pki.srvEncCertDer, pki.srvEncCertDer],
+	]
+	var ci: I64 = 0
+	for ci < badServerChains.Len() {
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: [.EccSm4GcmSm3]
+			insecureSkipVerify: true
+		}
+		var cli = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		_ = match cli.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let shMsg = match BuildServerHello(srvRand.AsSlice(), emptySid.AsSlice(), .EccSm4GcmSm3) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		let certMsg = BuildCertificateMessage(badServerChains[ci])
+		let shRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, shMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let certRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, certMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let wire = List[U8].WithCapacity(shRec.Len() + certRec.Len())
+		AppendSlice(wire, shRec.AsSlice())
+		AppendSlice(wire, certRec.AsSlice())
+		match cli.Feed(wire.AsSlice()) {
+			.Ok(_) => t.Assert(false, "client must reject rogue server wrong KeyUsage chain #" + ci.ToString())
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+		}
+		ci += 1
+	}
+
+	// 2. Rogue mTLS client sends wrong KeyUsage dual-cert pairs over the wire to TlcpServerHandshake.
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	let badClientChains: List[List[List[U8]]] = [
+		[pki.cliEncCertDer, pki.cliSignCertDer],
+		[pki.cliSignCertDer, pki.cliSignCertDer],
+		[pki.cliEncCertDer, pki.cliEncCertDer],
+	]
+	var mi: I64 = 0
+	for mi < badClientChains.Len() {
+		var srv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let cliRand = ZeroBytes(32)
+		cliRand.Set(0, (0x10 + mi) as U8)
+		let chMsg = match BuildClientHello(cliRand.AsSlice(), emptySid.AsSlice(), [.EccSm4GcmSm3], "tlcp.example.com") {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		let chRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, chMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		_ = match srv.Feed(chRec.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let badCliCertMsg = BuildCertificateMessage(badClientChains[mi])
+		let badCliCertRec = match EncodePlaintextRecord(CONTENT_HANDSHAKE, badCliCertMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		match srv.Feed(badCliCertRec.AsSlice()) {
+			.Ok(_) => t.Assert(false, "server must reject mTLS client wrong KeyUsage chain #" + mi.ToString())
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+		}
+		mi += 1
+	}
+
+	// 3. Misconfigured client with swapped mTLS dual certs rejects in BuildClientFlight with KeyUsageMismatch.
+	let badCliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		clientSignCertDer: pki.cliEncCertDer
+		clientSignKey: pki.cliEncKey
+		clientEncCertDer: pki.cliSignCertDer
+		clientEncKey: pki.cliSignKey
+	}
+	var badCli = match TlcpClientHandshake.NewAt(badCliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var goodSrv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch = match badCli.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf = match goodSrv.Feed(ch.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	match badCli.Feed(sf.AsSlice()) {
+		.Ok(_) => t.Assert(false, "client with swapped mTLS certs must reject")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+}
+
+@Test
+fun TestTamperedFinishedVerifyDataAndCertVerify(t: ^testing.Test) {
+	let pki = BuildTestPki(0x7Du8)
+	let nowSec: I64 = 1790000000
+
+	// Test validly encrypted Finished with 1-bit flipped verify_data on BOTH GCM and CBC, BOTH directions!
+	let suites: List[TlcpSuite] = [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	var si: I64 = 0
+	for si < suites.Len() {
+		let suite = suites[si]
+		let cliCfg = TlcpClientConfig{
+			serverName: "tlcp.example.com"
+			rootCas: [pki.caCertDer]
+			suites: [suite]
+		}
+		let srvCfg = TlcpServerConfig{
+			signCertDer: pki.srvSignCertDer
+			signKey: pki.srvSignKey
+			encCertDer: pki.srvEncCertDer
+			encKey: pki.srvEncKey
+			suites: [suite]
+		}
+
+		// A. Validly encrypted Client Finished with 1-bit flipped verify_data -> server rejects verify_data!
+		var cliA = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvA = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chA = match cliA.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfA = match srvA.Feed(chA.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfA = match cliA.Feed(sfA.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let r0Len = 5 + ReadBeU16(cfA.AsSlice(), 3) as I64
+		let r1Len = 5 + ReadBeU16(cfA.AsSlice(), r0Len + 3) as I64
+		_ = match srvA.Feed(cfA.AsSlice()[0..r0Len + r1Len]) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cliHash = srvA.transcript.Finalize()
+		let realVerify = match ComputeVerifyData(srvA.masterSecret.AsSlice(), true, cliHash.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		realVerify.Set(0, realVerify[0] ^ 0x01u8)
+		let badFinMsg = match BuildFinishedMessage(realVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		var fakeCliWrite = match DeriveKeyMaterial(suite, srvA.masterSecret.AsSlice(), srvA.clientRandom.AsSlice(), srvA.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let badCliFinRec = match fakeCliWrite.EncryptRecord(CONTENT_HANDSHAKE, badFinMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		match srvA.Feed(badCliFinRec.AsSlice()) {
+			.Ok(_) => t.Assert(false, "server must reject 1-bit flipped Client Finished verify_data")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Assert(e.message.Contains("verify_data mismatch"), "expected verify_data mismatch, got: " + e.message)
+			}
+		}
+		t.Equal(srvA.masterSecret.Len(), 0)
+
+		// B. Validly encrypted Server Finished with 1-bit flipped verify_data -> client rejects verify_data!
+		var cliB = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvB = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chB = match cliB.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfB = match srvB.Feed(chB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfB = match cliB.Feed(sfB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sFinB = match srvB.Feed(cfB.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let ccsLen = 5 + ReadBeU16(sFinB.AsSlice(), 3) as I64
+		let srvHash = cliB.transcript.Finalize()
+		let realSrvVerify = match ComputeVerifyData(cliB.masterSecret.AsSlice(), false, srvHash.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		realSrvVerify.Set(11, realSrvVerify[11] ^ 0x01u8)
+		let badSrvFinMsg = match BuildFinishedMessage(realSrvVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		var fakeSrvWrite = match DeriveKeyMaterial(suite, cliB.masterSecret.AsSlice(), cliB.clientRandom.AsSlice(), cliB.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let badSrvFinRec = match fakeSrvWrite.EncryptRecord(CONTENT_HANDSHAKE, badSrvFinMsg.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let combined = List[U8].WithCapacity(ccsLen + badSrvFinRec.Len())
+		AppendSlice(combined, sFinB.AsSlice()[0..ccsLen])
+		AppendSlice(combined, badSrvFinRec.AsSlice())
+		match cliB.Feed(combined.AsSlice()) {
+			.Ok(_) => t.Assert(false, "client must reject 1-bit flipped Server Finished verify_data")
+			.Err(e) => {
+				t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+				t.Assert(e.message.Contains("verify_data mismatch"), "expected verify_data mismatch, got: " + e.message)
+			}
+		}
+		t.Equal(cliB.masterSecret.Len(), 0)
+
+		// C. Valid Server Finished with trailing handshake byte packed in same record -> Protocol error.
+		var cliC = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		var srvC = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let chC = match cliC.Start() {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sfC = match srvC.Feed(chC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let cfC = match cliC.Feed(sfC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let sFinC = match srvC.Feed(cfC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let ccsLenC = 5 + ReadBeU16(sFinC.AsSlice(), 3) as I64
+		let srvHashC = cliC.transcript.Finalize()
+		let validSrvVerify = match ComputeVerifyData(cliC.masterSecret.AsSlice(), false, srvHashC.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic e.ToString()
+		}
+		let finWithTrailing = match BuildFinishedMessage(validSrvVerify.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		finWithTrailing.Push(0xFFu8)
+		var fakeSrvWriteC = match DeriveKeyMaterial(suite, cliC.masterSecret.AsSlice(), cliC.clientRandom.AsSlice(), cliC.serverRandom.AsSlice()) {
+			.Ok(km) => match TlcpRecordCipher.New(suite, km.serverWriteKey, km.serverMacKey, km.serverWriteIv, TlcpLimits.Default()) {
+				.Ok(c) => c
+				.Err(e) => panic e.ToString()
+			}
+			.Err(e) => panic e.ToString()
+		}
+		let trailRec = match fakeSrvWriteC.EncryptRecord(CONTENT_HANDSHAKE, finWithTrailing.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		let combinedC = List[U8].WithCapacity(ccsLenC + trailRec.Len())
+		AppendSlice(combinedC, sFinC.AsSlice()[0..ccsLenC])
+		AppendSlice(combinedC, trailRec.AsSlice())
+		match cliC.Feed(combinedC.AsSlice()) {
+			.Ok(_) => t.Assert(false, "trailing bytes after Finished must fail")
+			.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+		}
+
+		si += 1
+	}
+
+	// D. Tampered mTLS CertificateVerify SM2 signature -> server rejects with Handshake.
+	let cliMtlsCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+		clientSignCertDer: pki.cliSignCertDer
+		clientSignKey: pki.cliSignKey
+		clientEncCertDer: pki.cliEncCertDer
+		clientEncKey: pki.cliEncKey
+	}
+	let srvMtlsCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+		requireClientAuth: true
+		clientCas: [pki.caCertDer]
+	}
+	var cliM = match TlcpClientHandshake.NewAt(cliMtlsCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srvM = match TlcpServerHandshake.NewAt(srvMtlsCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let chM = match cliM.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sfM = match srvM.Feed(chM.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let cfM = match cliM.Feed(sfM.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Records in cfM: [0]=ClientCert, [1]=ClientKeyExchange, [2]=CertificateVerify, [3]=CCS, [4]=Finished.
+	let off0 = 5 + ReadBeU16(cfM.AsSlice(), 3) as I64
+	let off1 = off0 + 5 + ReadBeU16(cfM.AsSlice(), off0 + 3) as I64
+	let cvRecLen = ReadBeU16(cfM.AsSlice(), off1 + 3) as I64
+	let badCfM = CopyRange(cfM, 0, cfM.Len())
+	let flipPos = off1 + 5 + cvRecLen - 2
+	badCfM.Set(flipPos, badCfM[flipPos] ^ 0x01u8)
+	match srvM.Feed(badCfM.AsSlice()) {
+		.Ok(_) => t.Assert(false, "tampered mTLS CertificateVerify signature must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+}

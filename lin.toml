@@ -8,5 +8,5 @@ description_zh = "纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书（签名证+�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/gm" = ">=0.3.0"
+"lin-community/gm" = ">=0.3.3"
 "lin-community/asn1" = ">=0.1.0"

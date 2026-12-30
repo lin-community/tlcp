@@ -1,0 +1,278 @@
+//! Constant-time GM/T 0024-2014 TLCP 1.1 SM4-CBC-SM3 (0xE013) record encryption and
+//! Lucky-13-resistant decryption.
+
+import core.mem
+import gm
+import std.crypto
+import std.rand
+
+// ===== Branchless Constant-Time Primitives (for Lucky-13-resistant SM4-CBC) =====
+
+/// Returns `0xFFu8` when `a < b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+fun CtLtMaskU8(a: I64, b: I64) -> U8 {
+	let diff = a as U64 - b as U64
+	let bit = diff >> 63
+	(0u64 - bit) as U8
+}
+
+/// Returns `0xFFu8` when `a <= b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+fun CtLeMaskU8(a: I64, b: I64) -> U8 {
+	CtLtMaskU8(a, b + 1)
+}
+
+/// Returns `0xFFu8` when `a == b`, else `0x00u8`, without data-dependent branches.
+fun CtEqMaskU8(a: I64, b: I64) -> U8 {
+	let x = (a ^ b) as U64
+	let nz = (x | 0u64 - x) >> 63
+	(0u64 - (nz ^ 1u64)) as U8
+}
+
+/// Constant-time selection: returns `a` if `chooseA == 0xFFu8`, else `b` (when `chooseA == 0x00u8`).
+fun CtSelectI64(a: I64, b: I64, chooseA: U8) -> I64 {
+	let mask = 0u64 - (chooseA & 1u8) as U64
+	let au = a as U64
+	let bu = b as U64
+	(bu ^ (mask & (au ^ bu))) as I64
+}
+
+fun ComputeCbcMac(cipher: ^TlcpRecordCipher, aad: Slice[U8], payload: Slice[U8]) -> Array[U8, 32] {
+	match cipher.hmacState {
+		.Some(hs) => hs.SumTwoArray(aad, payload)
+		.None => {
+			var tmpHmac = HmacSm3State.New(cipher.macKey.AsSlice())
+			defer {
+				tmpHmac.Zeroize()
+			}
+			tmpHmac.SumTwoArray(aad, payload)
+		}
+	}
+}
+
+fun EncryptCbcRecordImpl(
+	cipher: ^TlcpRecordCipher,
+	contentType: U8,
+	plaintext: Slice[U8],
+	explicitIv: Slice[U8],
+) -> List[U8] ! TlcpError {
+	// TLCP 1.1 / TLS 1.1 CBC padding: padLen in 1..16, each byte = padLen - 1.
+	let bodyLen = plaintext.Len() + 32
+	let padLen = 16 - bodyLen % 16
+	let paddedLen = bodyLen + padLen
+	let fragLen = 16 + paddedLen
+	if fragLen > cipher.limits.maxRecordCiphertextBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
+	}
+	let aad = BuildRecordAad(cipher.seq, contentType, plaintext.Len())
+	let mac = ComputeCbcMac(cipher, aad.AsSlice(), plaintext)
+	defer {
+		crypto.Zeroize(aad.AsSlice())
+		crypto.Zeroize(mac.AsSlice())
+		ZeroizeAndClear(cipher.scratchBuf)
+		ZeroizeAndClear(cipher.macScratch)
+	}
+
+	let padByte = (padLen - 1) as U8
+	cipher.scratchBuf.Clear()
+	cipher.scratchBuf.Reserve(paddedLen)
+	if plaintext.Len() > 0 {
+		cipher.scratchBuf.AppendSlice(plaintext)
+	}
+	cipher.scratchBuf.AppendSlice(mac.AsSlice())
+	var p: I64 = 0
+	for p < padLen {
+		cipher.scratchBuf.Push(padByte)
+		p += 1
+	}
+
+	let totalLen = 5 + fragLen
+	let out = List[U8].WithCapacity(totalLen)
+	out.Push(contentType)
+	out.Push(TLCP_VERSION_MAJOR)
+	out.Push(TLCP_VERSION_MINOR)
+	PushBeU16(out, fragLen as U16)
+	if explicitIv.Len() == 16 {
+		out.AppendSlice(explicitIv)
+	} else {
+		let iv = match rand.Bytes(16) {
+			.Ok(bs) => bs
+			.Err(_) => return .Err(TlcpError.New(.Protocol, "tlcp: CSPRNG failed for CBC IV"))
+		}
+		out.AppendSlice(iv.AsSlice())
+	}
+
+	// `gm.Sm4CbcEncryptInto` uses single-pinned SIMD XOR + SM4 and appends one extra 16-byte PKCS#7
+	// block after `paddedLen` (already a multiple of 16); slice the exact `paddedLen` ciphertext bytes.
+	match gm.Sm4CbcEncryptInto(cipher.encKey.AsSlice(), out.AsSlice()[5..21], cipher.scratchBuf.AsSlice(), cipher.macScratch) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e.ToString()))
+	}
+	out.AppendSlice(cipher.macScratch.AsSlice()[0..paddedLen])
+	.Ok(out)
+}
+
+/// Constant-time SM4-CBC decrypt + TLS/TLCP padding check + HMAC-SM3 verification.
+/// Never branches on padding byte validity before computing and comparing HMAC-SM3,
+/// extracts the candidate MAC without secret-dependent indexing, equalizes exact SM3
+/// compression block count across all padding lengths (Lucky-13 mitigation), wipes
+/// sensitive temporaries, and always returns a single uniform `.DecryptFailed` error.
+fun DecryptCbcFragmentCtImpl(cipher: ^TlcpRecordCipher, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+	// Need 16B explicit IV + at least 3 blocks (48B: 32B MAC + >=1B pad_len rounded to 16).
+	if fragment.Len() < 64 || (fragment.Len() - 16) % 16 != 0 {
+		return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+	defer {
+		ZeroizeAndClear(cipher.scratchBuf)
+		ZeroizeBytes(cipher.blockTmp)
+	}
+	let plainLen = fragment.Len() - 16
+	let ctBuf = cipher.scratchBuf
+	ctBuf.Clear()
+	ctBuf.Reserve(plainLen + 16)
+	ctBuf.AppendSlice(fragment[16..fragment.Len()])
+
+	// Append a single public-only dummy ciphertext block `E_K(lastCt ^ 0x10..0x10)` so `gm.Sm4CbcDecryptInto`
+	// runs its 64-block constant-time bitsliced SM4-CBC kernel over all `plainLen` bytes and strips
+	// only this dummy PKCS#7 block without inspecting any secret TLS padding byte.
+	let dummyIn = cipher.blockTmp
+	var di: I64 = 0
+	for di < 16 {
+		dummyIn.Set(di, fragment[plainLen + di] ^ 0x10u8)
+		di += 1
+	}
+	fixed (ctBuf) {
+		// SAFETY: `ctBuf` has capacity >= `plainLen + 16` from `Reserve`; `EncryptBlockInto` writes `[plainLen..plainLen+16)`.
+		unsafe {
+			ctBuf.SetLen(plainLen + 16)
+		}
+	}
+	match cipher.sm4.EncryptBlockInto(ctBuf, plainLen, dummyIn, 0) {
+		.Ok(_) => {}
+		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+
+	let dec = List[U8].WithCapacity(plainLen + 16)
+	match gm.Sm4CbcDecryptInto(cipher.encKey.AsSlice(), fragment[0..16], ctBuf.AsSlice(), dec) {
+		.Ok(_) => {}
+		.Err(_) => {
+			ZeroizeAndClear(dec)
+			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+		}
+	}
+	if dec.Len() != plainLen {
+		ZeroizeAndClear(dec)
+		return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+
+	// Single pinned constant-time pass: trailing padding validation + 4x U64 word-parallel MAC extraction.
+	let extractedMac: Array[U8, 32] = Array.Zero()
+	var badPad: U8 = 0u8
+	var safeLen: I64 = 0
+	fixed (dec) {
+		// SAFETY: `dec.Len() == plainLen`, `plainLen >= 48` and multiple of 16; `winStart >= 0` and
+		// `winEnd == plainLen - 32` guarantee `pos + 32 <= plainLen` for all 4 `U64` unaligned loads.
+		// Strictly constant-time: zero secret-dependent branches or memory accesses.
+		unsafe {
+			let dp = dec.AsPtr()
+			let ep = extractedMac.AsPtr()
+
+			// 1. Constant-time padding validation across trailing min(plainLen, 256) bytes.
+			let padByte = dp[plainLen - 1] as I64
+			let totalPad = padByte + 1
+			let maxPad = plainLen - 32
+			let padRangeOk = CtLeMaskU8(totalPad, maxPad)
+			badPad = (padRangeOk ^ 0xFFu8) & 1u8
+
+			let scanLen = if plainLen < 256 { plainLen } else { 256 }
+			var si: I64 = 0
+			for si < scanLen {
+				let inPad = CtLtMaskU8(si, totalPad) & padRangeOk
+				let diff = dp[plainLen - 1 - si] ^ (padByte as U8)
+				badPad = badPad | (diff & inPad)
+				si += 1
+			}
+
+			let rawContentLen = plainLen - 32 - totalPad
+			let contentLen = CtSelectI64(rawContentLen, 0, padRangeOk)
+			let lenWithinLimit = CtLeMaskU8(contentLen, cipher.limits.maxRecordPlaintextBytes)
+			badPad = badPad | ((lenWithinLimit ^ 0xFFu8) & 1u8)
+			safeLen = CtSelectI64(contentLen, 0, lenWithinLimit)
+
+			// 2. Constant-time MAC extraction from window [winStart ..= plainLen - 32] via 4x U64 lanes.
+			let winStart = if plainLen > 288 { plainLen - 288 } else { 0 }
+			let winEnd = plainLen - 32
+			let inWin = CtLeMaskU8(winStart, safeLen)
+			let macStart = CtSelectI64(safeLen, winStart, inWin)
+			var m0: U64 = 0u64
+			var m1: U64 = 0u64
+			var m2: U64 = 0u64
+			var m3: U64 = 0u64
+			var pos = winStart
+			for pos <= winEnd {
+				let eqMask = CtEqMaskU8(pos, macStart)
+				let eq64 = 0u64 - (eqMask & 1u8) as U64
+				m0 = m0 | (mem.ReadUnaligned[U64]((dp + pos) as *U64) & eq64)
+				m1 = m1 | (mem.ReadUnaligned[U64]((dp + pos + 8) as *U64) & eq64)
+				m2 = m2 | (mem.ReadUnaligned[U64]((dp + pos + 16) as *U64) & eq64)
+				m3 = m3 | (mem.ReadUnaligned[U64]((dp + pos + 24) as *U64) & eq64)
+				pos += 1
+			}
+			mem.WriteUnaligned[U64](ep as *U64, m0)
+			mem.WriteUnaligned[U64]((ep + 8) as *U64, m1)
+			mem.WriteUnaligned[U64]((ep + 16) as *U64, m2)
+			mem.WriteUnaligned[U64]((ep + 24) as *U64, m3)
+		}
+	}
+
+	// 3. Unconditional HMAC-SM3 computation + exact SM3 block-count equalization (Lucky-13 mitigation).
+	let aad = BuildRecordAad(cipher.seq, contentType, safeLen)
+	let expectedMac = ComputeCbcMac(cipher, aad.AsSlice(), dec.AsSlice()[0..safeLen])
+	crypto.Zeroize(aad.AsSlice())
+
+	// Inner HMAC-SM3 compresses `((13 + safeLen + 9) + 63) / 64 = (safeLen + 85) / 64` blocks
+	// after the 64-byte ipad block. Max possible `safeLen` is `plainLen - 33`, yielding
+	// `maxBlocks = (plainLen + 52) / 64`. Running `extraBlocks = maxBlocks - realBlocks` dummy
+	// 64-byte blocks plus `FinalizeArray()` makes total SM3 compressions `maxBlocks + 1`, invariant
+	// with respect to secret `safeLen`.
+	let realBlocks = (safeLen + 85) / 64
+	let maxBlocks = (plainLen + 52) / 64
+	let extraBlocks = if maxBlocks > realBlocks {
+		maxBlocks - realBlocks
+	} else {
+		0
+	}
+	var dummyHasher = gm.Sm3Hasher.New()
+	let dummySlice = cipher.dummyBlock.AsSlice()
+	var eb: I64 = 0
+	for eb < extraBlocks {
+		dummyHasher.WriteSlice(dummySlice)
+		eb += 1
+	}
+	let dummyDigest = dummyHasher.FinalizeArray()
+	dummyHasher.Zeroize()
+
+	// 4. Constant-time MAC comparison + combine with padding failure flag.
+	var macDiff: U8 = 0u8
+	var k: I64 = 0
+	for k < 32 {
+		macDiff = macDiff | (expectedMac[k] ^ extractedMac[k])
+		k += 1
+	}
+	// Keep dummyDigest live without affecting correctness (x ^ x == 0).
+	let keepDummy = dummyDigest[0] ^ dummyDigest[0]
+	crypto.Zeroize(expectedMac.AsSlice())
+	crypto.Zeroize(extractedMac.AsSlice())
+	crypto.Zeroize(dummyDigest.AsSlice())
+	if (badPad | macDiff | keepDummy) != 0u8 {
+		ZeroizeBytes(dec)
+		return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+	// Wipe trailing MAC + padding bytes before truncating `dec` to `safeLen`.
+	if safeLen < plainLen {
+		crypto.Zeroize(dec.AsSlice()[safeLen..plainLen])
+	}
+	// SAFETY: `0 <= safeLen <= plainLen == dec.Len()`, verified constant-time above.
+	unsafe {
+		dec.SetLen(safeLen)
+	}
+	.Ok(dec)
+}

@@ -1,6 +1,7 @@
 //! GM/T 0024-2014 §6.3 SM3-based Pseudo-Random Function (PRF) and key schedule.
 
 import gm
+import std.crypto
 
 const MAX_PRF_OUTPUT_LEN: I64 = 4096
 
@@ -28,10 +29,7 @@ def TlcpKeyMaterial {
 
 /// Flushes buffered bytes and resets an `Sm3Hasher` state so secret data does not linger.
 fun ZeroizeSm3Hasher(var h: gm.Sm3Hasher) {
-	let zeros = ZeroBytes(64)
-	h.Write(zeros)
-	h.Reset()
-	h = gm.Sm3Hasher.New()
+	h.Zeroize()
 }
 
 /// Precomputed RFC 2104 HMAC-SM3 inner/outer hasher states to avoid re-hashing the key block.
@@ -42,63 +40,98 @@ struct HmacSm3State {
 
 def HmacSm3State {
 	fun New(key: Slice[U8]) -> HmacSm3State {
-		let kBytes = if key.Len() > 64 {
-			gm.Sm3Sum(SliceToList(key))
-		} else {
-			SliceToList(key)
-		}
-		let ipad = List[U8].WithCapacity(64)
-		let opad = List[U8].WithCapacity(64)
+		var keyBlock: Array[U8, 64] = Array.Zero()
+		var ipad: Array[U8, 64] = Array.Zero()
+		var opad: Array[U8, 64] = Array.Zero()
 		defer {
-			ZeroizeBytes(kBytes)
-			ZeroizeBytes(ipad)
-			ZeroizeBytes(opad)
+			crypto.Zeroize(keyBlock.AsSlice())
+			crypto.Zeroize(ipad.AsSlice())
+			crypto.Zeroize(opad.AsSlice())
+		}
+		if key.Len() > 64 {
+			var kh = gm.Sm3Hasher.New()
+			kh.WriteSlice(key)
+			let hashed = kh.FinalizeArray()
+			kh.Zeroize()
+			var j: I64 = 0
+			for j < 32 {
+				keyBlock[j] = hashed[j]
+				j += 1
+			}
+			crypto.Zeroize(hashed.AsSlice())
+		} else {
+			var j: I64 = 0
+			for j < key.Len() {
+				keyBlock[j] = key[j]
+				j += 1
+			}
 		}
 		var i: I64 = 0
 		for i < 64 {
-			let kb = if i < kBytes.Len() { kBytes[i] } else { 0u8 }
-			ipad.Push(kb ^ 0x36u8)
-			opad.Push(kb ^ 0x5Cu8)
+			let kb = keyBlock[i]
+			ipad[i] = kb ^ 0x36u8
+			opad[i] = kb ^ 0x5Cu8
 			i += 1
 		}
 		var inner = gm.Sm3Hasher.New()
-		inner.Write(ipad)
+		inner.WriteSlice(ipad.AsSlice())
 		var outer = gm.Sm3Hasher.New()
-		outer.Write(opad)
+		outer.WriteSlice(opad.AsSlice())
 		HmacSm3State{ inner: inner; outer: outer }
 	}
 
 	fun Zeroize(var self) {
-		ZeroizeSm3Hasher(var self.inner)
-		ZeroizeSm3Hasher(var self.outer)
+		self.inner.Zeroize()
+		self.outer.Zeroize()
 	}
 
-	fun SumOne(self, data: List[U8]) -> List[U8] {
+	fun SumOneArray(self, data: Slice[U8]) -> Array[U8, 32] {
 		var ih = self.inner.Clone()
-		ih.Write(data)
-		let d = ih.Finalize()
-		ih.Reset()
+		ih.WriteSlice(data)
+		let d = ih.FinalizeArray()
+		ih.Zeroize()
 		var oh = self.outer.Clone()
-		oh.Write(d)
-		let out = oh.Finalize()
-		oh.Reset()
-		ZeroizeBytes(d)
+		oh.WriteSlice(d.AsSlice())
+		let out = oh.FinalizeArray()
+		oh.Zeroize()
+		crypto.Zeroize(d.AsSlice())
 		out
 	}
 
-	fun SumTwo(self, first: List[U8], second: List[U8]) -> List[U8] {
+	fun SumTwoArray(self, first: Slice[U8], second: Slice[U8]) -> Array[U8, 32] {
 		var ih = self.inner.Clone()
-		ih.Write(first)
-		ih.Write(second)
-		let d = ih.Finalize()
-		ih.Reset()
+		ih.WriteSlice(first)
+		ih.WriteSlice(second)
+		let d = ih.FinalizeArray()
+		ih.Zeroize()
 		var oh = self.outer.Clone()
-		oh.Write(d)
-		let out = oh.Finalize()
-		oh.Reset()
-		ZeroizeBytes(d)
+		oh.WriteSlice(d.AsSlice())
+		let out = oh.FinalizeArray()
+		oh.Zeroize()
+		crypto.Zeroize(d.AsSlice())
 		out
 	}
+}
+
+fun Sm3PrfExpandWithSeed(hmacState: HmacSm3State, fullSeed: Slice[U8], outLen: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(outLen)
+	var a = hmacState.SumOneArray(fullSeed)
+	defer {
+		crypto.Zeroize(a.AsSlice())
+	}
+	for out.Len() < outLen {
+		let block = hmacState.SumTwoArray(a.AsSlice(), fullSeed)
+		let remain = outLen - out.Len()
+		let take = if remain < 32 { remain } else { 32 }
+		out.AppendSlice(block.AsSlice()[0..take])
+		crypto.Zeroize(block.AsSlice())
+		if out.Len() < outLen {
+			let nextA = hmacState.SumOneArray(a.AsSlice())
+			crypto.Zeroize(a.AsSlice())
+			a = nextA
+		}
+	}
+	out
 }
 
 /// Computes the GM/T 0024-2014 `P_SM3(secret, label || seed)` PRF expansion to `outLen` bytes.
@@ -106,9 +139,8 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 	if outLen < 0 || outLen > MAX_PRF_OUTPUT_LEN {
 		return .Err(TlcpError.New(.LimitExceeded, "tlcp: PRF output length out of bounds"))
 	}
-	let out = List[U8].WithCapacity(outLen)
 	if outLen == 0 {
-		return .Ok(out)
+		return .Ok([])
 	}
 
 	var hmacState = HmacSm3State.New(secret)
@@ -116,31 +148,32 @@ pub fun Sm3Prf(secret: Slice[U8], label: String, seed: Slice[U8], outLen: I64) -
 		hmacState.Zeroize()
 	}
 	let labelBytes = label.Bytes()
-	let fullSeed = List[U8].WithCapacity(labelBytes.Len() + seed.Len())
+	let totalSeedLen = labelBytes.Len() + seed.Len()
+	if totalSeedLen <= 128 {
+		var seedBuf: Array[U8, 128] = Array.Zero()
+		defer {
+			crypto.Zeroize(seedBuf.AsSlice())
+		}
+		var i: I64 = 0
+		for i < labelBytes.Len() {
+			seedBuf[i] = labelBytes[i]
+			i += 1
+		}
+		var j: I64 = 0
+		for j < seed.Len() {
+			seedBuf[labelBytes.Len() + j] = seed[j]
+			j += 1
+		}
+		return .Ok(Sm3PrfExpandWithSeed(hmacState, seedBuf.AsSlice()[0..totalSeedLen], outLen))
+	}
+
+	let fullSeed = List[U8].WithCapacity(totalSeedLen)
+	defer {
+		ZeroizeBytes(fullSeed)
+	}
 	AppendSlice(fullSeed, labelBytes)
 	AppendSlice(fullSeed, seed)
-
-	var a = hmacState.SumOne(fullSeed)
-	defer {
-		ZeroizeBytes(a)
-	}
-	for out.Len() < outLen {
-		let block = hmacState.SumTwo(a, fullSeed)
-		let remain = outLen - out.Len()
-		let take = if remain < block.Len() {
-			remain
-		} else {
-			block.Len()
-		}
-		out.AppendSlice(block.AsSlice()[0..take])
-		ZeroizeBytes(block)
-		if out.Len() < outLen {
-			let nextA = hmacState.SumOne(a)
-			ZeroizeBytes(a)
-			a = nextA
-		}
-	}
-	.Ok(out)
+	.Ok(Sm3PrfExpandWithSeed(hmacState, fullSeed.AsSlice(), outLen))
 }
 
 /// Derives the 48-byte TLCP `master_secret` from `preMasterSecret`, `clientRandom`, and `serverRandom`.
@@ -155,9 +188,13 @@ pub fun DeriveMasterSecret(
 	if clientRandom.Len() != 32 || serverRandom.Len() != 32 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: client/server random must be 32 bytes"))
 	}
-	let seed = List[U8].WithCapacity(64)
-	AppendSlice(seed, clientRandom)
-	AppendSlice(seed, serverRandom)
+	var seed: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		seed[i] = clientRandom[i]
+		seed[32 + i] = serverRandom[i]
+		i += 1
+	}
 	Sm3Prf(preMasterSecret, "master secret", seed.AsSlice(), 48)
 }
 
@@ -175,9 +212,13 @@ pub fun DeriveKeyMaterial(
 		return .Err(TlcpError.New(.Handshake, "tlcp: client/server random must be 32 bytes"))
 	}
 	// GM/T 0024-2014 §6.3.3: key_block seed uses server_random || client_random.
-	let seed = List[U8].WithCapacity(64)
-	AppendSlice(seed, serverRandom)
-	AppendSlice(seed, clientRandom)
+	var seed: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		seed[i] = serverRandom[i]
+		seed[32 + i] = clientRandom[i]
+		i += 1
+	}
 
 	match suite {
 		.EccSm4GcmSm3 => {

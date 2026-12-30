@@ -1,0 +1,119 @@
+//! Shared Sans-IO TLCP 1.1 handshake session state, framing buffer, and utility helpers.
+
+import asn1
+import core.mem
+import std.rand
+
+/// Completed TLCP 1.1 session state produced by a Sans-IO handshake machine.
+pub struct TlcpSessionState {
+	pub suite: TlcpSuite
+	pub readCipher: TlcpRecordCipher
+	pub writeCipher: TlcpRecordCipher
+	pub peerSignCert: ?asn1.X509Summary
+	pub peerEncCert: ?asn1.X509Summary
+	pub mutualAuth: Bool
+	pub leftoverWire: List[U8]
+}
+
+def TlcpSessionState {
+	/// Securely overwrites traffic ciphers and any buffered wire bytes with zeros.
+	pub fun Zeroize(var self) {
+		self.readCipher.Zeroize()
+		self.writeCipher.Zeroize()
+		ZeroizeAndClear(self.leftoverWire)
+	}
+}
+
+struct HandshakeMessage {
+	msgType: U8
+	raw: List[U8]
+}
+
+def HandshakeMessage {
+	fun BodySlice(self) -> Slice[U8] {
+		self.raw.AsSlice()[4..self.raw.Len()]
+	}
+}
+
+fun TakeNextHandshakeMessage(
+	hsBuf: List[U8],
+	hsOffBox: List[I64],
+	limits: TlcpLimits,
+) -> ?HandshakeMessage ! TlcpError {
+	let off = hsOffBox[0]
+	let avail = hsBuf.Len() - off
+	if avail < 4 {
+		return .Ok(.None)
+	}
+	let msgType = hsBuf[off]
+	let bodyLen = ReadBeU24(hsBuf.AsSlice(), off + 1)
+	if bodyLen > limits.maxHandshakeMessageBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: handshake message exceeds maxHandshakeMessageBytes"))
+	}
+	if avail < 4 + bodyLen {
+		return .Ok(.None)
+	}
+	let raw = CopyRange(hsBuf, off, off + 4 + bodyLen)
+	let nextOff = off + 4 + bodyLen
+	if nextOff >= hsBuf.Len() {
+		hsBuf.Clear()
+		hsOffBox.Set(0, 0)
+	} else {
+		hsOffBox.Set(0, nextOff)
+	}
+	.Ok(.Some(HandshakeMessage{ msgType: msgType; raw: raw }))
+}
+
+fun CompactWireBuffer(buf: List[U8], offBox: List[I64]) {
+	let off = offBox[0]
+	if off == 0 {
+		return
+	}
+	if off >= buf.Len() {
+		buf.Clear()
+		offBox.Set(0, 0)
+		return
+	}
+	if off >= 4096 {
+		let rem = buf.Len() - off
+		fixed (buf) {
+			// SAFETY: `0 < off < buf.Len()` and `rem = buf.Len() - off`;
+			// `mem.Move` safely shifts overlapping region `[off..off+rem)` to `[0..rem)`.
+			unsafe {
+				let p = buf.AsPtr()
+				mem.Move(p, p + off, rem)
+				buf.SetLen(rem)
+			}
+		}
+		offBox.Set(0, 0)
+	}
+}
+
+fun GenerateRandomBytes(n: I64) -> List[U8] ! TlcpError {
+	match rand.Bytes(n) {
+		.Ok(bs) => .Ok(bs)
+		.Err(_) => .Err(TlcpError.New(.Protocol, "tlcp: OS CSPRNG failed"))
+	}
+}
+
+fun SuiteOffered(offered: List[TlcpSuite], target: TlcpSuite) -> Bool {
+	var i: I64 = 0
+	for i < offered.Len() {
+		if offered[i].Code() == target.Code() {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ListContainsU16(xs: List[U16], target: U16) -> Bool {
+	var i: I64 = 0
+	for i < xs.Len() {
+		if xs[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}

@@ -21,6 +21,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Configure LF checkout
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -51,7 +55,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
@@ -60,7 +64,7 @@ jobs:
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
-      - name: Pure-Lin boundary scan
+      - name: File-size gate (<=600L) & Pure-Lin / SAFETY scan
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -71,22 +75,34 @@ jobs:
           python3 - <<'PY'
           import pathlib, re, sys
           missing = []
-          for p in sorted(pathlib.Path("src").rglob("*.lin")):
-              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+          oversized = []
+          for root in ("src", "examples"):
+              rp = pathlib.Path(root)
+              if not rp.exists():
                   continue
-              lines = p.read_text(encoding="utf-8").splitlines()
-              for i, line in enumerate(lines):
-                  s = line.strip()
-                  if s.startswith("//"):
+              for p in sorted(rp.rglob("*.lin")):
+                  lines = p.read_text(encoding="utf-8").splitlines()
+                  if len(lines) > 600:
+                      oversized.append(f"{p}: {len(lines)} lines (>600)")
+                  if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
                       continue
-                  if re.search(r"\bunsafe\b", line):
-                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
-                      if "SAFETY:" not in ctx:
-                          missing.append(f"{p}:{i + 1}: {s}")
+                  for i, line in enumerate(lines):
+                      s = line.strip()
+                      if s.startswith("//"):
+                          continue
+                      if re.search(r"\bunsafe\b", line):
+                          ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                          if "SAFETY:" not in ctx:
+                              missing.append(f"{p}:{i + 1}: {s}")
+          if oversized:
+              print("ERROR: .lin files exceed 600-line limit:")
+              for o in oversized:
+                  print(" ", o)
+              sys.exit(1)
           if missing:
               print("ERROR: unsafe usage missing // SAFETY: comment:")
               for m in missing:
                   print(" ", m)
               sys.exit(1)
-          print("All non-test unsafe usages annotated with // SAFETY:.")
+          print("All .lin files <=600L and all non-test unsafe usages annotated with // SAFETY:.")
           PY

@@ -11,6 +11,25 @@ pub fun EncodeHandshakeMessage(msgType: U8, body: Slice[U8]) -> List[U8] {
 	out
 }
 
+/// Allocates a single buffer pre-filled with a 4-byte handshake header placeholder.
+fun BeginHandshakeMessage(msgType: U8, expectedBodyLen: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(4 + expectedBodyLen)
+	out.Push(msgType)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out
+}
+
+/// Patches the 24-bit big-endian handshake body length into `msg[1..4]`.
+fun FinishHandshakeMessage(msg: List[U8]) -> List[U8] {
+	let bodyLen = msg.Len() - 4
+	msg.Set(1, ((bodyLen >> 16) & 0xFF) as U8)
+	msg.Set(2, ((bodyLen >> 8) & 0xFF) as U8)
+	msg.Set(3, (bodyLen & 0xFF) as U8)
+	msg
+}
+
 /// Parsed `ClientHello` fields.
 pub struct ParsedClientHello {
 	pub version: U16
@@ -44,20 +63,25 @@ pub fun BuildClientHello(
 	if suites.Len() == 0 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: at least one cipher suite is required"))
 	}
-	let body = List[U8].WithCapacity(64 + suites.Len() * 2 + serverName.Len())
-	PushBeU16(body, TLCP_VERSION)
-	AppendSlice(body, clientRandom)
-	body.Push(sessionId.Len() as U8)
-	AppendSlice(body, sessionId)
-	PushBeU16(body, (suites.Len() * 2) as U16)
+	let extraExt = if serverName.Len() > 0 {
+		11 + serverName.Len()
+	} else {
+		0
+	}
+	let msg = BeginHandshakeMessage(HS_CLIENT_HELLO, 39 + sessionId.Len() + suites.Len() * 2 + extraExt)
+	PushBeU16(msg, TLCP_VERSION)
+	AppendSlice(msg, clientRandom)
+	msg.Push(sessionId.Len() as U8)
+	AppendSlice(msg, sessionId)
+	PushBeU16(msg, (suites.Len() * 2) as U16)
 	var i: I64 = 0
 	for i < suites.Len() {
-		PushBeU16(body, suites[i].Code())
+		PushBeU16(msg, suites[i].Code())
 		i += 1
 	}
 	// Compression methods: length 1, null (0x00).
-	body.Push(1u8)
-	body.Push(0u8)
+	msg.Push(1u8)
+	msg.Push(0u8)
 
 	// Optional RFC 6066 SNI extension (type 0x0000).
 	if serverName.Len() > 0 {
@@ -65,15 +89,15 @@ pub fun BuildClientHello(
 		let sniListLen = 3 + nameBytes.Len()
 		let extDataLen = 2 + sniListLen
 		let totalExtLen = 4 + extDataLen
-		PushBeU16(body, totalExtLen as U16)
-		PushBeU16(body, 0u16)
-		PushBeU16(body, extDataLen as U16)
-		PushBeU16(body, sniListLen as U16)
-		body.Push(0u8) // host_name
-		PushBeU16(body, nameBytes.Len() as U16)
-		AppendSlice(body, nameBytes)
+		PushBeU16(msg, totalExtLen as U16)
+		PushBeU16(msg, 0u16)
+		PushBeU16(msg, extDataLen as U16)
+		PushBeU16(msg, sniListLen as U16)
+		msg.Push(0u8) // host_name
+		PushBeU16(msg, nameBytes.Len() as U16)
+		AppendSlice(msg, nameBytes)
 	}
-	.Ok(EncodeHandshakeMessage(HS_CLIENT_HELLO, body.AsSlice()))
+	.Ok(FinishHandshakeMessage(msg))
 }
 
 /// Strictly parses a `ClientHello` message body, rejecting non-`0x0101` versions with `.Downgrade`.
@@ -176,14 +200,14 @@ pub fun BuildServerHello(serverRandom: Slice[U8], sessionId: Slice[U8], suite: T
 	if sessionId.Len() > 32 {
 		return .Err(TlcpError.New(.Handshake, "tlcp: session_id exceeds 32 bytes"))
 	}
-	let body = List[U8].WithCapacity(38 + sessionId.Len())
-	PushBeU16(body, TLCP_VERSION)
-	AppendSlice(body, serverRandom)
-	body.Push(sessionId.Len() as U8)
-	AppendSlice(body, sessionId)
-	PushBeU16(body, suite.Code())
-	body.Push(0u8) // null compression
-	.Ok(EncodeHandshakeMessage(HS_SERVER_HELLO, body.AsSlice()))
+	let msg = BeginHandshakeMessage(HS_SERVER_HELLO, 38 + sessionId.Len())
+	PushBeU16(msg, TLCP_VERSION)
+	AppendSlice(msg, serverRandom)
+	msg.Push(sessionId.Len() as U8)
+	AppendSlice(msg, sessionId)
+	PushBeU16(msg, suite.Code())
+	msg.Push(0u8) // null compression
+	.Ok(FinishHandshakeMessage(msg))
 }
 
 /// Strictly parses a `ServerHello` body, rejecting non-`0x0101` versions with `.Downgrade`.
@@ -251,15 +275,15 @@ pub fun BuildCertificateMessage(certsDer: List[List[U8]]) -> List[U8] {
 		totalBytes += 3 + certsDer[i].Len()
 		i += 1
 	}
-	let body = List[U8].WithCapacity(3 + totalBytes)
-	PushBeU24(body, totalBytes)
+	let msg = BeginHandshakeMessage(HS_CERTIFICATE, 3 + totalBytes)
+	PushBeU24(msg, totalBytes)
 	i = 0
 	for i < certsDer.Len() {
-		PushBeU24(body, certsDer[i].Len())
-		AppendSlice(body, certsDer[i].AsSlice())
+		PushBeU24(msg, certsDer[i].Len())
+		AppendSlice(msg, certsDer[i].AsSlice())
 		i += 1
 	}
-	EncodeHandshakeMessage(HS_CERTIFICATE, body.AsSlice())
+	FinishHandshakeMessage(msg)
 }
 
 /// Parses a TLCP `Certificate` handshake message body, enforcing `limits`.
@@ -325,10 +349,10 @@ pub fun BuildServerKeyExchange(
 		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: ServerKeyExchange sign failed: " + e.ToString()))
 	}
 	let sigDer = sig.ToDerBytes()
-	let body = List[U8].WithCapacity(2 + sigDer.Len())
-	PushBeU16(body, sigDer.Len() as U16)
-	AppendSlice(body, sigDer.AsSlice())
-	.Ok(EncodeHandshakeMessage(HS_SERVER_KEY_EXCHANGE, body.AsSlice()))
+	let msg = BeginHandshakeMessage(HS_SERVER_KEY_EXCHANGE, 2 + sigDer.Len())
+	PushBeU16(msg, sigDer.Len() as U16)
+	AppendSlice(msg, sigDer.AsSlice())
+	.Ok(FinishHandshakeMessage(msg))
 }
 
 /// Parses and verifies a GM/T 0024-2014 ECC `ServerKeyExchange` message using `serverSignPubKey`.
@@ -360,9 +384,8 @@ pub fun VerifyServerKeyExchange(
 
 /// Builds a `CertificateRequest` handshake message for optional mutual TLCP (mTLS).
 pub fun BuildCertificateRequest() -> List[U8] {
-	// certificate_types: [1, 64 (ecdsa/sm2_sign)], certificate_authorities: [0, 0]
-	let body: List[U8] = [1u8, 64u8, 0u8, 0u8]
-	EncodeHandshakeMessage(HS_CERTIFICATE_REQUEST, body.AsSlice())
+	// header(4) + certificate_types: [1, 64 (ecdsa/sm2_sign)], certificate_authorities: [0, 0]
+	[HS_CERTIFICATE_REQUEST, 0u8, 0u8, 4u8, 1u8, 64u8, 0u8, 0u8]
 }
 
 /// Validates a `CertificateRequest` handshake message body.
@@ -383,8 +406,7 @@ pub fun ParseCertificateRequest(body: Slice[U8]) -> Unit ! TlcpError {
 
 /// Builds an empty `ServerHelloDone` handshake message.
 pub fun BuildServerHelloDone() -> List[U8] {
-	let empty: List[U8] = []
-	EncodeHandshakeMessage(HS_SERVER_HELLO_DONE, empty.AsSlice())
+	[HS_SERVER_HELLO_DONE, 0u8, 0u8, 0u8]
 }
 
 /// Encrypts the 48-byte `preMasterSecret` under `serverEncPubKey`, converts to GM/T 0009 `SM2Cipher` DER,
@@ -398,10 +420,10 @@ pub fun BuildClientKeyExchange(serverEncPubKey: gm.Sm2PublicKey, preMasterSecret
 		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: SM2 encrypt PMS failed: " + e.ToString()))
 	}
 	let cipherDer = try Sm2RawC1C3C2ToAsn1Der(rawC1C3C2.AsSlice())
-	let body = List[U8].WithCapacity(2 + cipherDer.Len())
-	PushBeU16(body, cipherDer.Len() as U16)
-	AppendSlice(body, cipherDer.AsSlice())
-	.Ok(EncodeHandshakeMessage(HS_CLIENT_KEY_EXCHANGE, body.AsSlice()))
+	let msg = BeginHandshakeMessage(HS_CLIENT_KEY_EXCHANGE, 2 + cipherDer.Len())
+	PushBeU16(msg, cipherDer.Len() as U16)
+	AppendSlice(msg, cipherDer.AsSlice())
+	.Ok(FinishHandshakeMessage(msg))
 }
 
 /// Decodes `ClientKeyExchange`, converts GM/T 0009 `SM2Cipher` DER -> raw `C1C3C2`,
@@ -441,10 +463,10 @@ pub fun BuildCertificateVerify(clientSignKey: gm.Sm2PrivateKey, transcriptHash: 
 		.Err(e) => return .Err(TlcpError.New(.Handshake, "tlcp: CertificateVerify sign failed: " + e.ToString()))
 	}
 	let sigDer = sig.ToDerBytes()
-	let body = List[U8].WithCapacity(2 + sigDer.Len())
-	PushBeU16(body, sigDer.Len() as U16)
-	AppendSlice(body, sigDer.AsSlice())
-	.Ok(EncodeHandshakeMessage(HS_CERTIFICATE_VERIFY, body.AsSlice()))
+	let msg = BeginHandshakeMessage(HS_CERTIFICATE_VERIFY, 2 + sigDer.Len())
+	PushBeU16(msg, sigDer.Len() as U16)
+	AppendSlice(msg, sigDer.AsSlice())
+	.Ok(FinishHandshakeMessage(msg))
 }
 
 /// Verifies a client `CertificateVerify` message against `clientSignPubKey` and `transcriptHash`.

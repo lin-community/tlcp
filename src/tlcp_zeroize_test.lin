@@ -1,0 +1,172 @@
+@file:When(BuildTarget.IS_TEST)
+
+import gm
+import std.testing
+
+fun AllZeroBytes(buf: List[U8]) -> Bool {
+	var i: I64 = 0
+	for i < buf.Len() {
+		if buf[i] != 0u8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestSecretZeroizationLifecycle(t: ^testing.Test) {
+	let pki = BuildServerOnlyPki(0x9Au8)
+	let nowSec: I64 = 1790000000
+	let limits = TlcpLimits.Default()
+
+	// 1. TlcpKeyMaterial.Zeroize() overwrites all derived keys/IVs in place with zeros,
+	//    and does NOT corrupt ciphers created earlier (defensive key copy).
+	let pms = ZeroBytes(48)
+	pms.Set(0, 0x01u8)
+	pms.Set(1, 0x01u8)
+	pms.Set(47, 0xA5u8)
+	let cRand = ZeroBytes(32)
+	let sRand = ZeroBytes(32)
+	cRand.Set(0, 0x11u8)
+	sRand.Set(0, 0x22u8)
+	let ms = match DeriveMasterSecret(pms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	var km = match DeriveKeyMaterial(.EccSm4CbcSm3, ms.AsSlice(), cRand.AsSlice(), sRand.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	var cEnc = match TlcpRecordCipher.New(.EccSm4CbcSm3, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var cDec = match TlcpRecordCipher.New(.EccSm4CbcSm3, km.clientWriteKey, km.clientMacKey, km.clientWriteIv, limits) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(!AllZeroBytes(km.clientWriteKey), "derived key must be non-zero before Zeroize")
+	km.Zeroize()
+	t.Assert(AllZeroBytes(km.clientMacKey), "clientMacKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverMacKey), "serverMacKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.clientWriteKey), "clientWriteKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverWriteKey), "serverWriteKey must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.clientWriteIv), "clientWriteIv must be all-zero after Zeroize")
+	t.Assert(AllZeroBytes(km.serverWriteIv), "serverWriteIv must be all-zero after Zeroize")
+
+	// Live ciphers must still round-trip after km.Zeroize().
+	let msg = gm.StringToBytes("isolated-cipher-keys")
+	let rec = match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let dec = match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, rec.AsSlice()[5..rec.Len()]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(gm.ConstantTimeEqual(msg, dec), "defensively copied cipher keys must survive km.Zeroize()")
+
+	// 2. TlcpRecordCipher.Zeroize() wipes keys, marks IsZeroized(), and blocks further use.
+	cEnc.Zeroize()
+	cDec.Zeroize()
+	t.Assert(cEnc.IsZeroized(), "cEnc must report IsZeroized() == true")
+	t.Equal(cEnc.encKey.Len(), 0)
+	t.Equal(cEnc.macKey.Len(), 0)
+	t.Equal(cEnc.implicitIv.Len(), 0)
+	t.Assert(cEnc.hmacState.IsNone(), "hmacState must be cleared on Zeroize")
+	match cEnc.EncryptRecord(CONTENT_APPLICATION_DATA, msg.AsSlice()) {
+		.Ok(_) => t.Assert(false, "EncryptRecord on zeroized cipher must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+	match cDec.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, rec.AsSlice()[5..rec.Len()]) {
+		.Ok(_) => t.Assert(false, "DecryptRecord on zeroized cipher must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Protocol)
+	}
+
+	// 3. Full Sans-IO handshake lifecycle: no dangling secrets after completion & TakeEstablished().
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	let srvCfg = TlcpServerConfig{
+		signCertDer: pki.srvSignCertDer
+		signKey: pki.srvSignKey
+		encCertDer: pki.srvEncCertDer
+		encKey: pki.srvEncKey
+		suites: [.EccSm4GcmSm3]
+	}
+	var cli = match TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var srv = match TlcpServerHandshake.NewAt(srvCfg, nowSec) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let ch = match cli.Start() {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sf = match srv.Feed(ch.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Server signing key is already zeroized immediately after ServerKeyExchange!
+	t.Assert(
+		AllZeroBytes(srv.signPriv.ToBytes()),
+		"server signPriv must be zeroized immediately after ServerKeyExchange",
+	)
+	let cf = match cli.Feed(sf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let sFin = match srv.Feed(cf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Server encryption key & masterSecret are already zeroized on SRV_DONE!
+	t.Assert(AllZeroBytes(srv.encPriv.ToBytes()), "server encPriv must be zeroized after ClientKeyExchange")
+	t.Equal(srv.masterSecret.Len(), 0)
+	_ = match cli.Feed(sFin.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	// Client masterSecret is already zeroized on CLI_DONE!
+	t.Equal(cli.masterSecret.Len(), 0)
+
+	var cSess = match cli.TakeEstablished() {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	var sSess = match srv.TakeEstablished() {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	// No dangling ciphers remain in handshake structs, and second TakeEstablished fails.
+	t.Assert(cli.readCipherBox[0].IsNone(), "cli.readCipherBox must be cleared after TakeEstablished")
+	t.Assert(cli.writeCipherBox[0].IsNone(), "cli.writeCipherBox must be cleared after TakeEstablished")
+	t.Assert(srv.readCipherBox[0].IsNone(), "srv.readCipherBox must be cleared after TakeEstablished")
+	t.Assert(srv.writeCipherBox[0].IsNone(), "srv.writeCipherBox must be cleared after TakeEstablished")
+	match cli.TakeEstablished() {
+		.Ok(_) => t.Assert(false, "second cli.TakeEstablished() must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+	match srv.TakeEstablished() {
+		.Ok(_) => t.Assert(false, "second srv.TakeEstablished() must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.Handshake)
+	}
+
+	// Session state Zeroize() wipes both ciphers.
+	cSess.Zeroize()
+	sSess.Zeroize()
+	t.Assert(cSess.readCipher.IsZeroized(), "cSess.readCipher must be zeroized")
+	t.Assert(cSess.writeCipher.IsZeroized(), "cSess.writeCipher must be zeroized")
+	t.Assert(sSess.readCipher.IsZeroized(), "sSess.readCipher must be zeroized")
+	t.Assert(sSess.writeCipher.IsZeroized(), "sSess.writeCipher must be zeroized")
+	ZeroizeBytes(ms)
+	ZeroizeBytes(pms)
+	t.Assert(AllZeroBytes(ms), "masterSecret local buffer must be zeroized")
+	t.Assert(AllZeroBytes(pms), "pms local buffer must be zeroized")
+}

@@ -340,17 +340,7 @@ def TlcpClient {
 		}
 		let addrs = match net.Resolve(host) {
 			.Ok(xs) => xs
-			.Err(e) => {
-				// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS Resolve("localhost") fallback)
-				if EqIgnoreCaseAscii(host, "localhost") {
-					let loopback: List[net.IpAddr] = [
-						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6(),
-					]
-					loopback
-				} else {
-					return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
-				}
-			}
+			.Err(e) => return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
 		}
 		if addrs.Len() == 0 {
 			return .Err(TlcpError.New(.Io, "tlcp: no addresses resolved for " + host))
