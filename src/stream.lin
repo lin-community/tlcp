@@ -9,6 +9,7 @@ import std.io
 import std.net
 import std.time
 
+@Cold
 fun ClassifyNetError(op: String, errMsg: String) -> TlcpError {
 	if errMsg.Contains("TimedOut") || errMsg.Contains("timed out") ||
 			errMsg.Contains("timeout") || errMsg.Contains("WouldBlock") {
@@ -154,13 +155,11 @@ def TlcpStream {
 		}
 	}
 
-	fun ReadNextRecord(var self) -> RawRecord ! TlcpError {
+	fun ReadNextRecordSpan(var self) -> ParsedRecordSpan ! TlcpError {
 		for true {
-			let step = try TryParseRecord(self.wireBuf.AsSlice(), self.wireOff, self.limits)
-			if step.hasRecord {
-				self.wireOff += step.consumed
-				self.CompactWire()
-				return .Ok(step.record)
+			let span = try TryParseRecordSpan(self.wireBuf.AsSlice(), self.wireOff, self.limits)
+			if span.hasRecord {
+				return .Ok(span)
 			}
 			self.CompactWire()
 			if self.wireBuf.Len() >= self.limits.maxQueuedBytes {
@@ -189,6 +188,7 @@ def TlcpStream {
 		self.wireOff = 0
 	}
 
+	@Cold
 	fun AbortWithAlert(var self, alertDesc: U8) {
 		if self.closedBox[0] {
 			return
@@ -196,7 +196,7 @@ def TlcpStream {
 		self.closedBox.Set(0, true)
 		if alertDesc != 0u8 {
 			var wc = self.writeCipherBox[0]
-			let alertPayload: List[U8] = [ALERT_FATAL, alertDesc]
+			let alertPayload: Array[U8, 2] = [ALERT_FATAL, alertDesc]
 			if let .Ok(rec) = wc.EncryptRecord(CONTENT_ALERT, alertPayload.AsSlice()) {
 				self.writeCipherBox.Set(0, wc)
 				_ = SendAllTcp(self.tcp, rec)
@@ -220,7 +220,7 @@ def TlcpStream {
 				let empty: List[U8] = []
 				return .Ok(empty)
 			}
-			let rec = match self.ReadNextRecord() {
+			let span = match self.ReadNextRecordSpan() {
 				.Ok(r) => r
 				.Err(e) => {
 					match e.kind {
@@ -232,7 +232,8 @@ def TlcpStream {
 					return .Err(e)
 				}
 			}
-			let pt = match self.readCipher.DecryptRecord(rec.contentType, rec.version, rec.fragment.AsSlice()) {
+			let frag = self.wireBuf.AsSlice()[span.fragStart..span.fragEnd]
+			let pt = match self.readCipher.DecryptRecord(span.contentType, span.version, frag) {
 				.Ok(p) => p
 				.Err(e) => {
 					let desc = if e.kind == .LimitExceeded {
@@ -244,12 +245,14 @@ def TlcpStream {
 					return .Err(e)
 				}
 			}
-			if rec.contentType == CONTENT_APPLICATION_DATA {
+			self.wireOff += span.consumed
+			self.CompactWire()
+			if span.contentType == CONTENT_APPLICATION_DATA {
 				if pt.Len() > 0 {
 					self.appBuf = pt
 					self.appOff = 0
 				}
-			} else if rec.contentType == CONTENT_ALERT {
+			} else if span.contentType == CONTENT_ALERT {
 				if pt.Len() == 2 && pt[1] == ALERT_CLOSE_NOTIFY {
 					self.eof = true
 					self.readCipher.Zeroize()
@@ -319,7 +322,7 @@ def TlcpStream {
 		}
 		self.closedBox.Set(0, true)
 		var wc = self.writeCipherBox[0]
-		let alertPayload: List[U8] = [ALERT_WARNING, ALERT_CLOSE_NOTIFY]
+		let alertPayload: Array[U8, 2] = [ALERT_WARNING, ALERT_CLOSE_NOTIFY]
 		if let .Ok(rec) = wc.EncryptRecord(CONTENT_ALERT, alertPayload.AsSlice()) {
 			self.writeCipherBox.Set(0, wc)
 			_ = SendAllTcp(self.tcp, rec)
@@ -333,17 +336,43 @@ def TlcpStream {
 pub struct TlcpClient {}
 
 def TlcpClient {
+	fun ConnectToIp(
+		ip: net.IpAddr,
+		port: I64,
+		host: String,
+		cfg: TlcpClientConfig,
+		connectOpts: net.ConnectConfig,
+	) -> TlcpStream ! TlcpError {
+		let addr = net.SocketAddr.New(ip, port as U16)
+		var tcp = match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => s
+			.Err(e) => return .Err(ClassifyNetError("connect " + host + ":" + port.ToString(), e.ToString()))
+		}
+		if cfg.readTimeoutMs > 0 {
+			tcp.SetReadTimeout(time.Duration.FromMillis(cfg.readTimeoutMs))
+		}
+		if cfg.writeTimeoutMs > 0 {
+			tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.writeTimeoutMs))
+		}
+		_ = tcp.SetNoDelay(true)
+		let verifyName = if cfg.serverName.Len() > 0 {
+			cfg.serverName
+		} else {
+			host
+		}
+		match TlcpClient.Handshake(tcp, verifyName, cfg) {
+			.Ok(stream) => .Ok(stream)
+			.Err(e) => {
+				tcp.Close()
+				.Err(e)
+			}
+		}
+	}
+
 	/// Connects to `host:port` over TCP and completes a GM/T 0024-2014 TLCP 1.1 handshake.
 	pub fun Connect(host: String, port: I64, cfg: TlcpClientConfig) -> TlcpStream ! TlcpError {
 		if port <= 0 || port > 65535 {
 			return .Err(TlcpError.New(.Io, "tlcp: invalid port: " + port.ToString()))
-		}
-		let addrs = match net.Resolve(host) {
-			.Ok(xs) => xs
-			.Err(e) => return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
-		}
-		if addrs.Len() == 0 {
-			return .Err(TlcpError.New(.Io, "tlcp: no addresses resolved for " + host))
 		}
 		let connectTimeoutMs = if cfg.readTimeoutMs > 0 {
 			cfg.readTimeoutMs
@@ -355,35 +384,26 @@ def TlcpClient {
 			noDelay: true
 			keepAlive: false
 		}
+		if let .Some(ip) = net.IpAddr.Parse(host) {
+			return TlcpClient.ConnectToIp(ip, port, host, cfg, connectOpts)
+		}
+		let addrs = match net.Resolve(host) {
+			.Ok(xs) => xs
+			.Err(e) => return .Err(TlcpError.New(.Io, "tlcp: resolve failed for " + host + ": " + e.ToString()))
+		}
+		if addrs.Len() == 0 {
+			return .Err(TlcpError.New(.Io, "tlcp: no addresses resolved for " + host))
+		}
 		var lastErr = ""
 		var i: I64 = 0
 		for i < addrs.Len() {
-			let addr = net.SocketAddr.New(addrs[i], port as U16)
-			match net.TcpStream.ConnectWith(addr, connectOpts) {
-				.Ok(s) => {
-					var tcp = s
-					if cfg.readTimeoutMs > 0 {
-						tcp.SetReadTimeout(time.Duration.FromMillis(cfg.readTimeoutMs))
-					}
-					if cfg.writeTimeoutMs > 0 {
-						tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.writeTimeoutMs))
-					}
-					_ = tcp.SetNoDelay(true)
-					let verifyName = if cfg.serverName.Len() > 0 {
-						cfg.serverName
-					} else {
-						host
-					}
-					match TlcpClient.Handshake(tcp, verifyName, cfg) {
-						.Ok(stream) => return .Ok(stream)
-						.Err(e) => {
-							tcp.Close()
-							return .Err(e)
-						}
-					}
-				}
+			match TlcpClient.ConnectToIp(addrs[i], port, host, cfg, connectOpts) {
+				.Ok(stream) => return .Ok(stream)
 				.Err(e) => {
-					lastErr = e.ToString()
+					if e.kind != .Io && e.kind != .Timeout {
+						return .Err(e)
+					}
+					lastErr = e.message
 				}
 			}
 			i += 1
@@ -411,7 +431,7 @@ def TlcpClient {
 		let readBuf = List[U8].WithCapacity(4096)
 		for !hs.IsComplete() {
 			readBuf.Clear()
-			let got = match conn.Read(readBuf, 16384) {
+			let got = match conn.Read(readBuf, 4096) {
 				.Ok(n) => n
 				.Err(e) => return .Err(ClassifyNetError("handshake read", e.ToString()))
 			}
@@ -447,10 +467,10 @@ def TlcpServer {
 			hs.Zeroize()
 		}
 
-		let readBuf = List[U8].WithCapacity(4096)
+		let readBuf = List[U8].WithCapacity(2048)
 		for !hs.IsComplete() {
 			readBuf.Clear()
-			let got = match conn.Read(readBuf, 16384) {
+			let got = match conn.Read(readBuf, 2048) {
 				.Ok(n) => n
 				.Err(e) => return .Err(ClassifyNetError("handshake read", e.ToString()))
 			}

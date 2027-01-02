@@ -3,6 +3,71 @@
 import asn1
 import gm
 
+fun DerLenByteSize(n: I64) -> I64 {
+	if n < 128 {
+		return 1
+	}
+	if n < 256 {
+		return 2
+	}
+	if n < 65536 {
+		return 3
+	}
+	if n < 16777216 {
+		return 4
+	}
+	5
+}
+
+fun PushDerLen(dst: List[U8], n: I64) {
+	if n < 128 {
+		dst.Push(n as U8)
+		return
+	}
+	if n < 256 {
+		dst.Push(0x81u8)
+		dst.Push(n as U8)
+		return
+	}
+	if n < 65536 {
+		dst.Push(0x82u8)
+		dst.Push(((n >> 8) & 0xFF) as U8)
+		dst.Push((n & 0xFF) as U8)
+		return
+	}
+	if n < 16777216 {
+		dst.Push(0x83u8)
+		dst.Push(((n >> 16) & 0xFF) as U8)
+		dst.Push(((n >> 8) & 0xFF) as U8)
+		dst.Push((n & 0xFF) as U8)
+		return
+	}
+	dst.Push(0x84u8)
+	dst.Push(((n >> 24) & 0xFF) as U8)
+	dst.Push(((n >> 16) & 0xFF) as U8)
+	dst.Push(((n >> 8) & 0xFF) as U8)
+	dst.Push((n & 0xFF) as U8)
+}
+
+fun UnsignedIntTrimStart(bytes: Slice[U8]) -> I64 {
+	var start: I64 = 0
+	for start < bytes.Len() - 1 && bytes[start] == 0u8 {
+		start += 1
+	}
+	start
+}
+
+fun PushDerUnsignedInt32(dst: List[U8], bytes: Slice[U8], start: I64) {
+	let needZero = (bytes[start] & 0x80u8) != 0u8
+	let valLen = bytes.Len() - start + (if needZero { 1 } else { 0 })
+	dst.Push(0x02u8)
+	dst.Push(valLen as U8)
+	if needZero {
+		dst.Push(0u8)
+	}
+	dst.AppendSlice(bytes[start..bytes.Len()])
+}
+
 /// Converts a raw uncompressed `gm` `C1C3C2` ciphertext (`0x04 || X(32) || Y(32) || C3(32) || C2`)
 /// into a canonical GM/T 0009-2012 ASN.1 DER `SM2Cipher` SEQUENCE:
 /// `SEQUENCE { XCoordinate INTEGER, YCoordinate INTEGER, HASH OCTET STRING, CipherText OCTET STRING }`.
@@ -14,19 +79,40 @@ pub fun Sm2RawC1C3C2ToAsn1Der(raw: Slice[U8]) -> List[U8] ! TlcpError {
 	if raw[0] != 0x04u8 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: raw SM2 C1C3C2 must start with 0x04 uncompressed point"))
 	}
-	let xDer = asn1.EncodeUnsignedIntegerBytes(raw[1..33])
-	let yDer = asn1.EncodeUnsignedIntegerBytes(raw[33..65])
-	let c3Der = asn1.EncodeOctetString(raw[65..97])
-	let c2Der = asn1.EncodeOctetString(raw[97..raw.Len()])
-	let body = List[U8].WithCapacity(xDer.Len() + yDer.Len() + c3Der.Len() + c2Der.Len())
-	AppendSlice(body, xDer.AsSlice())
-	AppendSlice(body, yDer.AsSlice())
-	AppendSlice(body, c3Der.AsSlice())
-	AppendSlice(body, c2Der.AsSlice())
-	.Ok(asn1.EncodeSequence(body.AsSlice()))
+	let xSlice = raw[1..33]
+	let ySlice = raw[33..65]
+	let c3Slice = raw[65..97]
+	let c2Slice = raw[97..raw.Len()]
+	let xStart = UnsignedIntTrimStart(xSlice)
+	let yStart = UnsignedIntTrimStart(ySlice)
+	let xTlvLen = 2 + (32 - xStart) + (if (xSlice[xStart] & 0x80u8) != 0u8 {
+		1
+	} else {
+		0
+	})
+	let yTlvLen = 2 + (32 - yStart) + (if (ySlice[yStart] & 0x80u8) != 0u8 {
+		1
+	} else {
+		0
+	})
+	let c3TlvLen = 2 + 32
+	let c2TlvLen = 1 + DerLenByteSize(c2Slice.Len()) + c2Slice.Len()
+	let bodyLen = xTlvLen + yTlvLen + c3TlvLen + c2TlvLen
+	let out = List[U8].WithCapacity(1 + DerLenByteSize(bodyLen) + bodyLen)
+	out.Push(0x30u8)
+	PushDerLen(out, bodyLen)
+	PushDerUnsignedInt32(out, xSlice, xStart)
+	PushDerUnsignedInt32(out, ySlice, yStart)
+	out.Push(0x04u8)
+	out.Push(32u8)
+	out.AppendSlice(c3Slice)
+	out.Push(0x04u8)
+	PushDerLen(out, c2Slice.Len())
+	out.AppendSlice(c2Slice)
+	.Ok(out)
 }
 
-fun DecodeSm2Coord32(rawInt: List[U8]) -> List[U8] ! TlcpError {
+fun AppendSm2Coord32(dst: List[U8], rawInt: List[U8]) -> Unit ! TlcpError {
 	let n = rawInt.Len()
 	if n == 0 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: empty SM2Cipher coordinate integer"))
@@ -42,16 +128,15 @@ fun DecodeSm2Coord32(rawInt: List[U8]) -> List[U8] ! TlcpError {
 	if magLen > 32 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher coordinate exceeds 32 bytes"))
 	}
-	let out = List[U8].WithCapacity(32)
 	var pad = 32 - magLen
 	for pad > 0 {
-		out.Push(0u8)
+		dst.Push(0u8)
 		pad -= 1
 	}
 	if start < n {
-		out.AppendSlice(rawInt.AsSlice()[start..n])
+		dst.AppendSlice(rawInt.AsSlice()[start..n])
 	}
-	.Ok(out)
+	.Ok(.())
 }
 
 /// Strictly decodes a GM/T 0009-2012 ASN.1 DER `SM2Cipher` into raw uncompressed `C1C3C2` bytes
@@ -96,12 +181,10 @@ pub fun Sm2Asn1DerToRawC1C3C2WithLimits(der: Slice[U8], limits: asn1.Asn1Limits)
 	if c2.Len() == 0 {
 		return .Err(TlcpError.New(.Protocol, "tlcp: SM2Cipher CipherText must be non-empty"))
 	}
-	let x32 = try DecodeSm2Coord32(xRaw)
-	let y32 = try DecodeSm2Coord32(yRaw)
 	let out = List[U8].WithCapacity(1 + 32 + 32 + 32 + c2.Len())
 	out.Push(0x04u8)
-	AppendSlice(out, x32.AsSlice())
-	AppendSlice(out, y32.AsSlice())
+	try AppendSm2Coord32(out, xRaw)
+	try AppendSm2Coord32(out, yRaw)
 	AppendSlice(out, c3.AsSlice())
 	AppendSlice(out, c2.AsSlice())
 	.Ok(out)

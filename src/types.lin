@@ -179,6 +179,7 @@ def TlcpServerConfig {
 
 // ===== Internal Byte Helpers =====
 
+@Inline
 fun AppendSlice(dst: List[U8], src: Slice[U8]) {
 	if src.Len() > 0 {
 		dst.AppendSlice(src)
@@ -203,25 +204,30 @@ fun CopyRange(src: List[U8], start: I64, end: I64) -> List[U8] {
 	out
 }
 
+@Inline
 fun ReadBeU16(buf: Slice[U8], off: I64) -> U16 {
 	((buf[off] as U16) << 8) | (buf[off + 1] as U16)
 }
 
+@Inline
 fun ReadBeU24(buf: Slice[U8], off: I64) -> I64 {
 	((buf[off] as I64) << 16) | ((buf[off + 1] as I64) << 8) | (buf[off + 2] as I64)
 }
 
+@Inline
 fun PushBeU16(dst: List[U8], v: U16) {
 	dst.Push(((v >> 8) & 0xFFu16) as U8)
 	dst.Push((v & 0xFFu16) as U8)
 }
 
+@Inline
 fun PushBeU24(dst: List[U8], v: I64) {
 	dst.Push(((v >> 16) & 0xFF) as U8)
 	dst.Push(((v >> 8) & 0xFF) as U8)
 	dst.Push((v & 0xFF) as U8)
 }
 
+@Inline
 fun PushBeU64(dst: List[U8], v: U64) {
 	dst.Push(((v >> 56) & 0xFFu64) as U8)
 	dst.Push(((v >> 48) & 0xFFu64) as U8)
@@ -262,6 +268,7 @@ fun ZeroizeAndClear(buf: List[U8]) {
 	buf.Clear()
 }
 
+@Cold
 fun AlertDescriptionName(code: U8) -> String {
 	if code == ALERT_CLOSE_NOTIFY {
 		return "close_notify"

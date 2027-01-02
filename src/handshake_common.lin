@@ -24,44 +24,51 @@ def TlcpSessionState {
 	}
 }
 
-struct HandshakeMessage {
+struct HandshakeMessageSpan {
+	hasMessage: Bool
 	msgType: U8
-	raw: List[U8]
+	start: I64
+	end: I64
 }
 
-def HandshakeMessage {
-	fun BodySlice(self) -> Slice[U8] {
-		self.raw.AsSlice()[4..self.raw.Len()]
-	}
-}
-
-fun TakeNextHandshakeMessage(
-	hsBuf: List[U8],
-	hsOffBox: List[I64],
-	limits: TlcpLimits,
-) -> ?HandshakeMessage ! TlcpError {
-	let off = hsOffBox[0]
+fun PeekNextHandshakeSpan(hsBuf: Slice[U8], off: I64, limits: TlcpLimits) -> HandshakeMessageSpan ! TlcpError {
 	let avail = hsBuf.Len() - off
 	if avail < 4 {
-		return .Ok(.None)
+		return .Ok(HandshakeMessageSpan{
+			hasMessage: false
+			msgType: 0u8
+			start: 0
+			end: 0
+		})
 	}
 	let msgType = hsBuf[off]
-	let bodyLen = ReadBeU24(hsBuf.AsSlice(), off + 1)
+	let bodyLen = ReadBeU24(hsBuf, off + 1)
 	if bodyLen > limits.maxHandshakeMessageBytes {
 		return .Err(TlcpError.New(.LimitExceeded, "tlcp: handshake message exceeds maxHandshakeMessageBytes"))
 	}
 	if avail < 4 + bodyLen {
-		return .Ok(.None)
+		return .Ok(HandshakeMessageSpan{
+			hasMessage: false
+			msgType: 0u8
+			start: 0
+			end: 0
+		})
 	}
-	let raw = CopyRange(hsBuf, off, off + 4 + bodyLen)
-	let nextOff = off + 4 + bodyLen
+	.Ok(HandshakeMessageSpan{
+		hasMessage: true
+		msgType: msgType
+		start: off
+		end: off + 4 + bodyLen
+	})
+}
+
+fun AdvanceHandshakeBuf(hsBuf: List[U8], hsOffBox: List[I64], nextOff: I64) {
 	if nextOff >= hsBuf.Len() {
 		hsBuf.Clear()
 		hsOffBox.Set(0, 0)
 	} else {
 		hsOffBox.Set(0, nextOff)
 	}
-	.Ok(.Some(HandshakeMessage{ msgType: msgType; raw: raw }))
 }
 
 fun CompactWireBuffer(buf: List[U8], offBox: List[I64]) {

@@ -1,5 +1,6 @@
 //! GM/T 0024-2014 TLCP 1.1 record layer framing and SM4-GCM-SM3 (0xE053) record cipher.
 
+import core.mem
 import gm
 import std.crypto
 
@@ -45,15 +46,26 @@ pub struct ParsedRecordStep {
 	pub consumed: I64
 }
 
-/// Attempts to parse a single TLCP record from `buf[off..buf.Len()]` enforcing `limits`.
-/// Returns `hasRecord = false` if more bytes are needed.
-pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRecordStep ! TlcpError {
+/// Zero-copy span of one parsed TLCP wire record inside a caller-owned buffer.
+struct ParsedRecordSpan {
+	hasRecord: Bool
+	contentType: U8
+	version: U16
+	fragStart: I64
+	fragEnd: I64
+	consumed: I64
+}
+
+/// Zero-copy header parser for a single TLCP record inside `buf[off..buf.Len()]`.
+fun TryParseRecordSpan(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRecordSpan ! TlcpError {
 	let avail = buf.Len() - off
 	if avail < 5 {
-		let empty: List[U8] = []
-		return .Ok(ParsedRecordStep{
+		return .Ok(ParsedRecordSpan{
 			hasRecord: false
-			record: RawRecord{ contentType: 0u8; version: 0u16; fragment: empty }
+			contentType: 0u8
+			version: 0u16
+			fragStart: 0
+			fragEnd: 0
 			consumed: 0
 		})
 	}
@@ -70,6 +82,30 @@ pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRe
 		return .Err(TlcpError.New(.LimitExceeded, "tlcp: record_overflow (" + recLen.ToString() + " bytes)"))
 	}
 	if avail - 5 < recLen {
+		return .Ok(ParsedRecordSpan{
+			hasRecord: false
+			contentType: 0u8
+			version: 0u16
+			fragStart: 0
+			fragEnd: 0
+			consumed: 0
+		})
+	}
+	.Ok(ParsedRecordSpan{
+		hasRecord: true
+		contentType: contentType
+		version: version
+		fragStart: off + 5
+		fragEnd: off + 5 + recLen
+		consumed: 5 + recLen
+	})
+}
+
+/// Attempts to parse a single TLCP record from `buf[off..buf.Len()]` enforcing `limits`.
+/// Returns `hasRecord = false` if more bytes are needed.
+pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRecordStep ! TlcpError {
+	let span = try TryParseRecordSpan(buf, off, limits)
+	if !span.hasRecord {
 		let empty: List[U8] = []
 		return .Ok(ParsedRecordStep{
 			hasRecord: false
@@ -77,14 +113,15 @@ pub fun TryParseRecord(buf: Slice[U8], off: I64, limits: TlcpLimits) -> ParsedRe
 			consumed: 0
 		})
 	}
-	let frag = SliceToList(buf[off + 5..off + 5 + recLen])
+	let frag = SliceToList(buf[span.fragStart..span.fragEnd])
 	.Ok(ParsedRecordStep{
 		hasRecord: true
-		record: RawRecord{ contentType: contentType; version: version; fragment: frag }
-		consumed: 5 + recLen
+		record: RawRecord{ contentType: span.contentType; version: span.version; fragment: frag }
+		consumed: span.consumed
 	})
 }
 
+@Cold
 fun FormatHexU16(v: U16) -> String {
 	let hex: Slice[U8] = b"0123456789abcdef"
 	var out: Array[U8, 4] = Array.Zero()
@@ -96,6 +133,8 @@ fun FormatHexU16(v: U16) -> String {
 }
 
 /// Fills the 13-byte TLCP 1.1 record AAD (`seq_be64 || contentType || 0x01 0x01 || len_be16`) on the stack.
+@Inline
+@NoGC
 fun BuildRecordAad(seq: U64, contentType: U8, plainLen: I64) -> Array[U8, 13] {
 	var aad: Array[U8, 13] = Array.Zero()
 	aad[0] = ((seq >> 56) & 0xFFu64) as U8
@@ -118,7 +157,7 @@ fun BuildRecordAad(seq: U64, contentType: U8, plainLen: I64) -> Array[U8, 13] {
 /// Stateful per-direction TLCP 1.1 record cipher supporting `ECC_SM4_GCM_SM3` and `ECC_SM4_CBC_SM3`.
 pub struct TlcpRecordCipher {
 	suite: TlcpSuite
-	sm4: gm.Sm4Cipher
+	sm4: ?gm.Sm4Cipher = .None
 	encKey: List[U8]
 	macKey: List[U8]
 	implicitIv: List[U8]
@@ -127,9 +166,7 @@ pub struct TlcpRecordCipher {
 	zeroized: Bool = false
 	hmacState: ?HmacSm3State = .None
 	scratchBuf: List[U8] = []
-	macScratch: List[U8] = []
 	blockTmp: List[U8] = []
-	dummyBlock: List[U8] = []
 }
 
 def TlcpRecordCipher {
@@ -161,18 +198,25 @@ def TlcpRecordCipher {
 		let ownedEncKey = SliceToList(encKey.AsSlice())
 		let ownedMacKey = SliceToList(macKey.AsSlice())
 		let ownedIv = SliceToList(implicitIv.AsSlice())
-		let sm4 = match gm.Sm4Cipher.NewSlice(ownedEncKey.AsSlice()) {
-			.Ok(c) => c
-			.Err(e) => {
-				ZeroizeBytes(ownedEncKey)
-				ZeroizeBytes(ownedMacKey)
-				ZeroizeBytes(ownedIv)
-				return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
+		let sm4: ?gm.Sm4Cipher = match suite {
+			.EccSm4CbcSm3 => match gm.Sm4Cipher.NewSlice(ownedEncKey.AsSlice()) {
+				.Ok(c) => .Some(c)
+				.Err(e) => {
+					ZeroizeBytes(ownedEncKey)
+					ZeroizeBytes(ownedMacKey)
+					ZeroizeBytes(ownedIv)
+					return .Err(TlcpError.New(.Handshake, "tlcp: SM4 init failed: " + e.ToString()))
+				}
 			}
+			.EccSm4GcmSm3 => .None
 		}
 		let hmacState: ?HmacSm3State = match suite {
 			.EccSm4CbcSm3 => .Some(HmacSm3State.New(ownedMacKey.AsSlice()))
 			.EccSm4GcmSm3 => .None
+		}
+		let blockTmp = match suite {
+			.EccSm4CbcSm3 => ZeroBytes(16)
+			.EccSm4GcmSm3 => List[U8].New()
 		}
 		.Ok(TlcpRecordCipher{
 			suite: suite
@@ -185,9 +229,7 @@ def TlcpRecordCipher {
 			zeroized: false
 			hmacState: hmacState
 			scratchBuf: List[U8].New()
-			macScratch: List[U8].New()
-			blockTmp: ZeroBytes(16)
-			dummyBlock: ZeroBytes(64)
+			blockTmp: blockTmp
 		})
 	}
 
@@ -199,15 +241,17 @@ def TlcpRecordCipher {
 		ZeroizeAndClear(self.macKey)
 		ZeroizeAndClear(self.implicitIv)
 		ZeroizeAndClear(self.scratchBuf)
-		ZeroizeAndClear(self.macScratch)
 		ZeroizeAndClear(self.blockTmp)
-		ZeroizeAndClear(self.dummyBlock)
 		if let .Some(hs) = self.hmacState {
 			var hsMut = hs
 			hsMut.Zeroize()
 		}
 		self.hmacState = .None
-		self.sm4.Zeroize()
+		if let .Some(c) = self.sm4 {
+			var cMut = c
+			cMut.Zeroize()
+		}
+		self.sm4 = .None
 		self.seq = 0u64
 	}
 
@@ -245,7 +289,7 @@ def TlcpRecordCipher {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: record sequence number exhausted"))
 		}
 		let out = match self.suite {
-			.EccSm4GcmSm3 => try self.EncryptGcmRecord(contentType, plaintext, explicitIv)
+			.EccSm4GcmSm3 => try EncryptGcmRecordImpl(self, contentType, plaintext, explicitIv)
 			.EccSm4CbcSm3 => try EncryptCbcRecordImpl(self, contentType, plaintext, explicitIv)
 		}
 		self.seq = self.seq + 1u64
@@ -254,8 +298,7 @@ def TlcpRecordCipher {
 
 	/// Encrypts `plaintext` into a complete TLCP 1.1 record using standard nonce/IV generation.
 	pub fun EncryptRecord(var self, contentType: U8, plaintext: Slice[U8]) -> List[U8] ! TlcpError {
-		let empty: List[U8] = []
-		self.EncryptRecordWithIv(contentType, plaintext, empty.AsSlice())
+		self.EncryptRecordWithIv(contentType, plaintext, b"")
 	}
 
 	/// Authenticates and decrypts a TLCP 1.1 record fragment.
@@ -273,94 +316,120 @@ def TlcpRecordCipher {
 			return .Err(TlcpError.New(.LimitExceeded, "tlcp: record sequence number exhausted"))
 		}
 		let plain = match self.suite {
-			.EccSm4GcmSm3 => try self.DecryptGcmFragment(contentType, fragment)
+			.EccSm4GcmSm3 => try DecryptGcmFragmentImpl(self, contentType, fragment)
 			.EccSm4CbcSm3 => try DecryptCbcFragmentCtImpl(self, contentType, fragment)
 		}
 		self.seq = self.seq + 1u64
 		.Ok(plain)
 	}
+}
 
-	fun EncryptGcmRecord(self, contentType: U8, plaintext: Slice[U8], explicitIv: Slice[U8]) -> List[U8] ! TlcpError {
-		let fragLen = 8 + plaintext.Len() + 16
-		if fragLen > self.limits.maxRecordCiphertextBytes {
-			return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
-		}
-		var nonce: Array[U8, 12] = Array.Zero()
-		let aad = BuildRecordAad(self.seq, contentType, plaintext.Len())
-		defer {
-			ZeroizeAndClear(self.scratchBuf)
-			crypto.Zeroize(nonce.AsSlice())
-			crypto.Zeroize(aad.AsSlice())
-		}
-		nonce[0] = self.implicitIv[0]
-		nonce[1] = self.implicitIv[1]
-		nonce[2] = self.implicitIv[2]
-		nonce[3] = self.implicitIv[3]
-		if explicitIv.Len() == 8 {
-			var ni: I64 = 0
-			for ni < 8 {
-				nonce[4 + ni] = explicitIv[ni]
-				ni += 1
-			}
-		} else {
-			nonce[4] = ((self.seq >> 56) & 0xFFu64) as U8
-			nonce[5] = ((self.seq >> 48) & 0xFFu64) as U8
-			nonce[6] = ((self.seq >> 40) & 0xFFu64) as U8
-			nonce[7] = ((self.seq >> 32) & 0xFFu64) as U8
-			nonce[8] = ((self.seq >> 24) & 0xFFu64) as U8
-			nonce[9] = ((self.seq >> 16) & 0xFFu64) as U8
-			nonce[10] = ((self.seq >> 8) & 0xFFu64) as U8
-			nonce[11] = (self.seq & 0xFFu64) as U8
-		}
-		match gm.Sm4GcmSealInto(self.encKey.AsSlice(), nonce.AsSlice(), plaintext, aad.AsSlice(), self.scratchBuf) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: SM4-GCM seal failed: " + e.ToString()))
-		}
-		let ctTagLen = self.scratchBuf.Len()
-		if ctTagLen > self.limits.maxRecordCiphertextBytes - 8 {
-			return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
-		}
-		let out = List[U8].WithCapacity(5 + 8 + ctTagLen)
-		out.Push(contentType)
-		out.Push(TLCP_VERSION_MAJOR)
-		out.Push(TLCP_VERSION_MINOR)
-		PushBeU16(out, (8 + ctTagLen) as U16)
-		out.AppendSlice(nonce.AsSlice()[4..12])
-		out.AppendSlice(self.scratchBuf.AsSlice())
-		.Ok(out)
+fun EncryptGcmRecordImpl(
+	cipher: ^TlcpRecordCipher,
+	contentType: U8,
+	plaintext: Slice[U8],
+	explicitIv: Slice[U8],
+) -> List[U8] ! TlcpError {
+	let fragLen = 8 + plaintext.Len() + 16
+	if fragLen > cipher.limits.maxRecordCiphertextBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
 	}
-
-	fun DecryptGcmFragment(self, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
-		// Minimum fragment: 8-byte explicit nonce + 16-byte GCM tag.
-		if fragment.Len() < 24 {
-			return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
-		}
-		let ptLen = fragment.Len() - 24
-		if ptLen > self.limits.maxRecordPlaintextBytes {
-			return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext record_overflow"))
-		}
-		var nonce: Array[U8, 12] = Array.Zero()
-		let aad = BuildRecordAad(self.seq, contentType, ptLen)
-		defer {
-			crypto.Zeroize(nonce.AsSlice())
-			crypto.Zeroize(aad.AsSlice())
-		}
-		nonce[0] = self.implicitIv[0]
-		nonce[1] = self.implicitIv[1]
-		nonce[2] = self.implicitIv[2]
-		nonce[3] = self.implicitIv[3]
+	var nonce: Array[U8, 12] = Array.Zero()
+	let aad = BuildRecordAad(cipher.seq, contentType, plaintext.Len())
+	defer {
+		crypto.Zeroize(nonce.AsSlice())
+		crypto.Zeroize(aad.AsSlice())
+	}
+	nonce[0] = cipher.implicitIv[0]
+	nonce[1] = cipher.implicitIv[1]
+	nonce[2] = cipher.implicitIv[2]
+	nonce[3] = cipher.implicitIv[3]
+	if explicitIv.Len() == 8 {
 		var ni: I64 = 0
 		for ni < 8 {
-			nonce[4 + ni] = fragment[ni]
+			nonce[4 + ni] = explicitIv[ni]
 			ni += 1
 		}
-		let pt = List[U8].WithCapacity(ptLen)
-		match gm.Sm4GcmOpenInto(self.encKey.AsSlice(), nonce.AsSlice(), fragment[8..fragment.Len()], aad.AsSlice(), pt) {
-			.Ok(_) => .Ok(pt)
-			.Err(_) => {
-				ZeroizeAndClear(pt)
-				.Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	} else {
+		nonce[4] = ((cipher.seq >> 56) & 0xFFu64) as U8
+		nonce[5] = ((cipher.seq >> 48) & 0xFFu64) as U8
+		nonce[6] = ((cipher.seq >> 40) & 0xFFu64) as U8
+		nonce[7] = ((cipher.seq >> 32) & 0xFFu64) as U8
+		nonce[8] = ((cipher.seq >> 24) & 0xFFu64) as U8
+		nonce[9] = ((cipher.seq >> 16) & 0xFFu64) as U8
+		nonce[10] = ((cipher.seq >> 8) & 0xFFu64) as U8
+		nonce[11] = (cipher.seq & 0xFFu64) as U8
+	}
+	let out = List[U8].WithCapacity(5 + fragLen)
+	match gm.Sm4GcmSealInto(cipher.encKey.AsSlice(), nonce.AsSlice(), plaintext, aad.AsSlice(), out) {
+		.Ok(_) => {}
+		.Err(e) => {
+			ZeroizeAndClear(out)
+			return .Err(TlcpError.New(.DecryptFailed, "tlcp: SM4-GCM seal failed: " + e.ToString()))
+		}
+	}
+	let ctTagLen = out.Len()
+	if ctTagLen > cipher.limits.maxRecordCiphertextBytes - 8 {
+		ZeroizeAndClear(out)
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: encrypted fragment exceeds maxRecordCiphertextBytes"))
+	}
+	let wireFragLen = (8 + ctTagLen) as U16
+	out.Reserve(13)
+	fixed (out) {
+		// SAFETY: `out` is pinned by `fixed` and has capacity >= `13 + ctTagLen` (`Reserve(13)` above);
+		// `mem.Move` handles the overlapping right-shift `[0..ctTagLen) -> [13..13+ctTagLen)` and
+		// `[0..13)` is fully written before `SetLen(13 + ctTagLen)`.
+		unsafe {
+			let p = out.AsPtr()
+			if ctTagLen > 0 {
+				mem.Move(p + 13, p, ctTagLen)
 			}
+			p[0] = contentType
+			p[1] = TLCP_VERSION_MAJOR
+			p[2] = TLCP_VERSION_MINOR
+			p[3] = ((wireFragLen >> 8) & 0xFFu16) as U8
+			p[4] = (wireFragLen & 0xFFu16) as U8
+			var wi: I64 = 0
+			for wi < 8 {
+				p[5 + wi] = nonce[4 + wi]
+				wi += 1
+			}
+			out.SetLen(13 + ctTagLen)
+		}
+	}
+	.Ok(out)
+}
+
+fun DecryptGcmFragmentImpl(cipher: ^TlcpRecordCipher, contentType: U8, fragment: Slice[U8]) -> List[U8] ! TlcpError {
+	// Minimum fragment: 8-byte explicit nonce + 16-byte GCM tag.
+	if fragment.Len() < 24 {
+		return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+	let ptLen = fragment.Len() - 24
+	if ptLen > cipher.limits.maxRecordPlaintextBytes {
+		return .Err(TlcpError.New(.LimitExceeded, "tlcp: plaintext record_overflow"))
+	}
+	var nonce: Array[U8, 12] = Array.Zero()
+	let aad = BuildRecordAad(cipher.seq, contentType, ptLen)
+	defer {
+		crypto.Zeroize(nonce.AsSlice())
+		crypto.Zeroize(aad.AsSlice())
+	}
+	nonce[0] = cipher.implicitIv[0]
+	nonce[1] = cipher.implicitIv[1]
+	nonce[2] = cipher.implicitIv[2]
+	nonce[3] = cipher.implicitIv[3]
+	var ni: I64 = 0
+	for ni < 8 {
+		nonce[4 + ni] = fragment[ni]
+		ni += 1
+	}
+	let pt = List[U8].WithCapacity(ptLen)
+	match gm.Sm4GcmOpenInto(cipher.encKey.AsSlice(), nonce.AsSlice(), fragment[8..fragment.Len()], aad.AsSlice(), pt) {
+		.Ok(_) => .Ok(pt)
+		.Err(_) => {
+			ZeroizeAndClear(pt)
+			.Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
 		}
 	}
 }

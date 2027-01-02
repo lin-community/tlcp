@@ -9,6 +9,8 @@ import std.rand
 // ===== Branchless Constant-Time Primitives (for Lucky-13-resistant SM4-CBC) =====
 
 /// Returns `0xFFu8` when `a < b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+@Inline
+@NoGC
 fun CtLtMaskU8(a: I64, b: I64) -> U8 {
 	let diff = a as U64 - b as U64
 	let bit = diff >> 63
@@ -16,11 +18,15 @@ fun CtLtMaskU8(a: I64, b: I64) -> U8 {
 }
 
 /// Returns `0xFFu8` when `a <= b` (for `0 <= a, b < 65536`), else `0x00u8`, without data-dependent branches.
+@Inline
+@NoGC
 fun CtLeMaskU8(a: I64, b: I64) -> U8 {
 	CtLtMaskU8(a, b + 1)
 }
 
 /// Returns `0xFFu8` when `a == b`, else `0x00u8`, without data-dependent branches.
+@Inline
+@NoGC
 fun CtEqMaskU8(a: I64, b: I64) -> U8 {
 	let x = (a ^ b) as U64
 	let nz = (x | 0u64 - x) >> 63
@@ -28,6 +34,8 @@ fun CtEqMaskU8(a: I64, b: I64) -> U8 {
 }
 
 /// Constant-time selection: returns `a` if `chooseA == 0xFFu8`, else `b` (when `chooseA == 0x00u8`).
+@Inline
+@NoGC
 fun CtSelectI64(a: I64, b: I64, chooseA: U8) -> I64 {
 	let mask = 0u64 - (chooseA & 1u8) as U64
 	let au = a as U64
@@ -68,7 +76,6 @@ fun EncryptCbcRecordImpl(
 		crypto.Zeroize(aad.AsSlice())
 		crypto.Zeroize(mac.AsSlice())
 		ZeroizeAndClear(cipher.scratchBuf)
-		ZeroizeAndClear(cipher.macScratch)
 	}
 
 	let padByte = (padLen - 1) as U8
@@ -84,29 +91,63 @@ fun EncryptCbcRecordImpl(
 		p += 1
 	}
 
-	let totalLen = 5 + fragLen
-	let out = List[U8].WithCapacity(totalLen)
-	out.Push(contentType)
-	out.Push(TLCP_VERSION_MAJOR)
-	out.Push(TLCP_VERSION_MINOR)
-	PushBeU16(out, fragLen as U16)
+	var iv: Array[U8, 16] = Array.Zero()
 	if explicitIv.Len() == 16 {
-		out.AppendSlice(explicitIv)
+		var ii: I64 = 0
+		for ii < 16 {
+			iv[ii] = explicitIv[ii]
+			ii += 1
+		}
 	} else {
-		let iv = match rand.Bytes(16) {
-			.Ok(bs) => bs
+		let r0 = match rand.U64() {
+			.Ok(v) => v
 			.Err(_) => return .Err(TlcpError.New(.Protocol, "tlcp: CSPRNG failed for CBC IV"))
 		}
-		out.AppendSlice(iv.AsSlice())
+		let r1 = match rand.U64() {
+			.Ok(v) => v
+			.Err(_) => return .Err(TlcpError.New(.Protocol, "tlcp: CSPRNG failed for CBC IV"))
+		}
+		var b: I64 = 0
+		for b < 8 {
+			iv[b] = ((r0 >> (((7 - b) * 8) as U64)) & 0xFFu64) as U8
+			iv[8 + b] = ((r1 >> (((7 - b) * 8) as U64)) & 0xFFu64) as U8
+			b += 1
+		}
 	}
 
 	// `gm.Sm4CbcEncryptInto` uses single-pinned SIMD XOR + SM4 and appends one extra 16-byte PKCS#7
-	// block after `paddedLen` (already a multiple of 16); slice the exact `paddedLen` ciphertext bytes.
-	match gm.Sm4CbcEncryptInto(cipher.encKey.AsSlice(), out.AsSlice()[5..21], cipher.scratchBuf.AsSlice(), cipher.macScratch) {
+	// block after `paddedLen` (already a multiple of 16). Reserve 21-byte prefix + `paddedLen + 16`
+	// so we encrypt directly into `out` and shift only the `paddedLen` ciphertext bytes in place.
+	let out = List[U8].WithCapacity(21 + paddedLen + 16)
+	match gm.Sm4CbcEncryptInto(cipher.encKey.AsSlice(), iv.AsSlice(), cipher.scratchBuf.AsSlice(), out) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e.ToString()))
+		.Err(e) => {
+			ZeroizeAndClear(out)
+			return .Err(TlcpError.New(.Protocol, "tlcp: SM4-CBC encrypt failed: " + e.ToString()))
+		}
 	}
-	out.AppendSlice(cipher.macScratch.AsSlice()[0..paddedLen])
+	let wireFragLen = fragLen as U16
+	out.Reserve(21)
+	fixed (out) {
+		// SAFETY: `out` is pinned by `fixed` and has capacity >= `21 + paddedLen` (`WithCapacity` + `Reserve`);
+		// `mem.Move` handles the overlapping right-shift `[0..paddedLen) -> [21..21+paddedLen)` and
+		// `[0..21)` is fully written before `SetLen(21 + paddedLen)`.
+		unsafe {
+			let op = out.AsPtr()
+			mem.Move(op + 21, op, paddedLen)
+			op[0] = contentType
+			op[1] = TLCP_VERSION_MAJOR
+			op[2] = TLCP_VERSION_MINOR
+			op[3] = ((wireFragLen >> 8) & 0xFFu16) as U8
+			op[4] = (wireFragLen & 0xFFu16) as U8
+			var wi: I64 = 0
+			for wi < 16 {
+				op[5 + wi] = iv[wi]
+				wi += 1
+			}
+			out.SetLen(21 + paddedLen)
+		}
+	}
 	.Ok(out)
 }
 
@@ -121,7 +162,7 @@ fun DecryptCbcFragmentCtImpl(cipher: ^TlcpRecordCipher, contentType: U8, fragmen
 		return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
 	}
 	defer {
-		ZeroizeAndClear(cipher.scratchBuf)
+		cipher.scratchBuf.Clear()
 		ZeroizeBytes(cipher.blockTmp)
 	}
 	let plainLen = fragment.Len() - 16
@@ -145,7 +186,11 @@ fun DecryptCbcFragmentCtImpl(cipher: ^TlcpRecordCipher, contentType: U8, fragmen
 			ctBuf.SetLen(plainLen + 16)
 		}
 	}
-	match cipher.sm4.EncryptBlockInto(ctBuf, plainLen, dummyIn, 0) {
+	let sm4Cipher = match cipher.sm4 {
+		.Some(c) => c
+		.None => return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
+	}
+	match sm4Cipher.EncryptBlockInto(ctBuf, plainLen, dummyIn, 0) {
 		.Ok(_) => {}
 		.Err(_) => return .Err(TlcpError.New(.DecryptFailed, "tlcp: bad record mac"))
 	}
@@ -241,7 +286,8 @@ fun DecryptCbcFragmentCtImpl(cipher: ^TlcpRecordCipher, contentType: U8, fragmen
 		0
 	}
 	var dummyHasher = gm.Sm3Hasher.New()
-	let dummySlice = cipher.dummyBlock.AsSlice()
+	let dummyBlock: Array[U8, 64] = Array.Zero()
+	let dummySlice = dummyBlock.AsSlice()
 	var eb: I64 = 0
 	for eb < extraBlocks {
 		dummyHasher.WriteSlice(dummySlice)

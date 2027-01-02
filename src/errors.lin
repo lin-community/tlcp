@@ -82,6 +82,7 @@ pub struct TlcpError {
 
 def TlcpError {
 	/// Creates a new `TlcpError` with `kind` and human-readable `message`.
+	@Cold
 	pub fun New(kind: TlcpErrorKind, message: String) -> TlcpError {
 		TlcpError{ kind: kind; message: message }
 	}

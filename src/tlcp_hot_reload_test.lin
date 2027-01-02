@@ -1,0 +1,596 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import gm
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+struct ServerCertEpoch {
+	cn: String
+	signCertDer: List[U8]
+	signKey: List[U8]
+	encCertDer: List[U8]
+	encKey: List[U8]
+}
+
+struct HotReloadPki {
+	caCertDer: List[U8]
+	epochs: List[ServerCertEpoch]
+	cliSignCertDer: List[U8]
+	cliSignKey: List[U8]
+	cliEncCertDer: List[U8]
+	cliEncKey: List[U8]
+}
+
+fun SuiteFor(idx: I64) -> TlcpSuite {
+	if idx % 2 == 0 {
+		return .EccSm4GcmSm3
+	}
+	.EccSm4CbcSm3
+}
+
+fun CountTrue(ch: Channel[Bool], n: I64) -> I64 {
+	var passed: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if <-ch ?? false {
+			passed += 1
+		}
+		i += 1
+	}
+	passed
+}
+
+fun IssueHrCert(
+	cn: String,
+	serial: U8,
+	pubKey: gm.Sm2PublicKey,
+	caKey: gm.Sm2PrivateKey,
+	sans: List[String],
+	isCa: Bool,
+	ku: I64,
+) -> List[U8] {
+	IssueSm2Cert(
+		cn,
+		"Lin TLCP HotReload Root CA",
+		serial,
+		"240101000000Z",
+		"350101000000Z",
+		pubKey,
+		caKey,
+		sans,
+		isCa,
+		ku,
+	)
+}
+
+fun BuildHotReloadPki(seedBase: U8, epochCount: I64) -> HotReloadPki {
+	let caKey = MakeDeterministicSm2Key(seedBase)
+	let caKu = asn1.KEY_USAGE_KEY_CERT_SIGN | asn1.KEY_USAGE_CRL_SIGN
+	let caCert = IssueHrCert("Lin TLCP HotReload Root CA", 0x01u8, caKey.PublicKey(), caKey, [], true, caKu)
+	let epochs = List[ServerCertEpoch].WithCapacity(epochCount)
+	let srvSans: List[String] = ["tlcp.example.com", "127.0.0.1"]
+	let encKu = asn1.KEY_USAGE_KEY_ENCIPHERMENT | asn1.KEY_USAGE_DATA_ENCIPHERMENT
+	var g: I64 = 0
+	for g < epochCount {
+		let sp = MakeDeterministicSm2Key((seedBase as I64 + 10 + g * 4) as U8)
+		let ep = MakeDeterministicSm2Key((seedBase as I64 + 12 + g * 4) as U8)
+		let cn = "tlcp-gen" + g.ToString() + ".example.com"
+		let sCert = IssueHrCert(
+			cn,
+			(0x20 + g * 2) as U8,
+			sp.PublicKey(),
+			caKey,
+			srvSans,
+			false,
+			asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+		)
+		let eCert = IssueHrCert(cn, (0x21 + g * 2) as U8, ep.PublicKey(), caKey, srvSans, false, encKu)
+		epochs.Push(ServerCertEpoch{
+			cn: cn
+			signCertDer: sCert
+			signKey: sp.ToBytes()
+			encCertDer: eCert
+			encKey: ep.ToBytes()
+		})
+		g += 1
+	}
+	let csp = MakeDeterministicSm2Key((seedBase as I64 + 60) as U8)
+	let cep = MakeDeterministicSm2Key((seedBase as I64 + 62) as U8)
+	let cSans: List[String] = ["client-hr.example.com"]
+	let cSign = IssueHrCert(
+		"client-hr.example.com",
+		0x70u8,
+		csp.PublicKey(),
+		caKey,
+		cSans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
+	let cEnc = IssueHrCert(
+		"client-hr.example.com",
+		0x71u8,
+		cep.PublicKey(),
+		caKey,
+		cSans,
+		false,
+		asn1.KEY_USAGE_KEY_ENCIPHERMENT,
+	)
+	HotReloadPki{
+		caCertDer: caCert
+		epochs: epochs
+		cliSignCertDer: cSign
+		cliSignKey: csp.ToBytes()
+		cliEncCertDer: cEnc
+		cliEncKey: cep.ToBytes()
+	}
+}
+
+fun MakeOwnedServerConfig(ep: ServerCertEpoch, mtls: Bool, clientCas: List[List[U8]]) -> TlcpServerConfig {
+	TlcpServerConfig{
+		signCertDer: SliceToList(ep.signCertDer.AsSlice())
+		signKey: SliceToList(ep.signKey.AsSlice())
+		encCertDer: SliceToList(ep.encCertDer.AsSlice())
+		encKey: SliceToList(ep.encKey.AsSlice())
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: mtls
+		clientCas: clientCas
+		readTimeoutMs: 15000
+		writeTimeoutMs: 15000
+	}
+}
+
+fun SnapshotServerConfig(cfgLock: sync.RwLock[TlcpServerConfig]) -> TlcpServerConfig {
+	cfgLock.WithRead((ptr: ^TlcpServerConfig) => {
+		TlcpServerConfig{
+			signCertDer: SliceToList(ptr.signCertDer.AsSlice())
+			signKey: SliceToList(ptr.signKey.AsSlice())
+			encCertDer: SliceToList(ptr.encCertDer.AsSlice())
+			encKey: SliceToList(ptr.encKey.AsSlice())
+			suites: ptr.suites
+			requireClientAuth: ptr.requireClientAuth
+			clientCas: ptr.clientCas
+			readTimeoutMs: ptr.readTimeoutMs
+			writeTimeoutMs: ptr.writeTimeoutMs
+			limits: ptr.limits
+		}
+	})
+}
+
+fun ZeroizeServerConfigKeys(cfg: TlcpServerConfig) -> Bool {
+	ZeroizeBytes(cfg.signKey)
+	ZeroizeBytes(cfg.encKey)
+	AllZeroBytes(cfg.signKey) && AllZeroBytes(cfg.encKey)
+}
+
+fun SwapAndZeroizeServerConfig(cfgLock: sync.RwLock[TlcpServerConfig], nextCfg: TlcpServerConfig) -> Bool {
+	var wg = cfgLock.Write()
+	let oldCfg = *wg.Get()
+	wg.Set(nextCfg)
+	wg.Unlock()
+	ZeroizeServerConfigKeys(oldCfg)
+}
+
+fun TryValidatedRotateServerConfig(
+	cfgLock: sync.RwLock[TlcpServerConfig],
+	cand: TlcpServerConfig,
+	nowSec: I64,
+) -> Bool ! TlcpError {
+	var probe = try TlcpServerHandshake.NewAt(cand, nowSec)
+	probe.Zeroize()
+	let emptyCas: List[List[U8]] = []
+	let verified = try VerifyDualCertChainAt([cand.signCertDer, cand.encCertDer], emptyCas, "", nowSec, true, cand.limits)
+	var signCheck = match gm.Sm2PrivateKey.FromBytes(cand.signKey) {
+		.Ok(k) => k
+		.Err(e) => return .Err(TlcpError.New(.BadCert, "tlcp: invalid signing key: " + e.ToString()))
+	}
+	var encCheck = match gm.Sm2PrivateKey.FromBytes(cand.encKey) {
+		.Ok(k) => k
+		.Err(e) => {
+			signCheck.Zeroize()
+			return .Err(TlcpError.New(.BadCert, "tlcp: invalid encryption key: " + e.ToString()))
+		}
+	}
+	let matchOk = gm.ConstantTimeEqual(signCheck.PublicKey().ToBytes(), verified.signPubKey.ToBytes()) &&
+		gm.ConstantTimeEqual(encCheck.PublicKey().ToBytes(), verified.encPubKey.ToBytes())
+	signCheck.Zeroize()
+	encCheck.Zeroize()
+	if !matchOk {
+		return .Err(TlcpError.New(.BadCert, "tlcp: dual-cert private key does not match certificate public key"))
+	}
+	.Ok(SwapAndZeroizeServerConfig(cfgLock, cand))
+}
+
+fun CertCn(c: ?asn1.X509Summary) -> String {
+	match c {
+		.Some(x) => x.subjectCn
+		.None => ""
+	}
+}
+
+fun EpochIndexFromCn(cn: String, epochCount: I64) -> I64 {
+	var g: I64 = 0
+	for g < epochCount {
+		if cn == "tlcp-gen" + g.ToString() + ".example.com" {
+			return g
+		}
+		g += 1
+	}
+	-1
+}
+
+fun MakeTaggedPayload(workerId: I64, iter: I64, size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 31 + workerId * 17 + iter * 13 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun StartDualCertRotator(
+	cfgLock: sync.RwLock[TlcpServerConfig],
+	epochs: List[ServerCertEpoch],
+	mtls: Bool,
+	clientCas: List[List[U8]],
+	intervalMs: I64,
+	rotStop: Channel[Bool],
+	rotStats: Channel[I64],
+) {
+	_ = spawn {
+		var rotations: I64 = 0
+		var allWiped = true
+		var nextIdx: I64 = 1
+		var running = true
+		for running {
+			let nextCfg = MakeOwnedServerConfig(epochs[nextIdx], mtls, clientCas)
+			if !SwapAndZeroizeServerConfig(cfgLock, nextCfg) {
+				allWiped = false
+			}
+			rotations += 1
+			nextIdx = (nextIdx + 1) % epochs.Len()
+			time.Sleep(time.Duration.FromMillis(intervalMs))
+			if let .Ok(_) = rotStop.TryRecv() {
+				running = false
+			}
+		}
+		_ = rotStats <- (if allWiped { rotations } else { -rotations })
+		true
+	}
+}
+
+fun RunHotReloadServerConn(tcp: net.TcpStream, cfgLock: sync.RwLock[TlcpServerConfig], payloadLen: I64) -> Bool {
+	let snap = SnapshotServerConfig(cfgLock)
+	let accepted = TlcpServer.Accept(tcp, snap)
+	let keysWiped = ZeroizeServerConfigKeys(snap)
+	match accepted {
+		.Ok(s) => {
+			var st = s
+			var ok = false
+			if let .Ok(got) = ReadExactTlcp(var st, payloadLen) {
+				let dig = gm.Sm3Sum(got)
+				if st.WriteAll(dig.AsSlice()).IsOk() {
+					if let .Ok(eofChunk) = st.Read(32) {
+						ok = keysWiped && eofChunk.Len() == 0
+					}
+				}
+			}
+			st.Close()
+			ok && st.readCipher.IsZeroized() && st.writeCipherBox[0].IsZeroized()
+		}
+		.Err(_) => {
+			var tcpMut = tcp
+			tcpMut.Close()
+			false
+		}
+	}
+}
+
+fun RunHotReloadClientConn(
+	port: I64,
+	caCertDer: List[U8],
+	suite: TlcpSuite,
+	epochCount: I64,
+	wid: I64,
+	it: I64,
+) -> I64 {
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [caCertDer]
+		suites: [suite]
+		readTimeoutMs: 15000
+		writeTimeoutMs: 15000
+	}
+	var st = match TlcpClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => s
+		.Err(_) => return -1
+	}
+	let signCn = CertCn(st.PeerSignCert())
+	let encCn = CertCn(st.PeerEncCert())
+	let epIdx = EpochIndexFromCn(signCn, epochCount)
+	let payload = MakeTaggedPayload(wid, it, 512)
+	let expectedDig = gm.Sm3Sum(payload)
+	var dataOk = false
+	if signCn == encCn && epIdx >= 0 && st.Suite() == suite && st.WriteAll(payload.AsSlice()).IsOk() {
+		if let .Ok(ack) = ReadExactTlcp(var st, 32) {
+			dataOk = gm.ConstantTimeEqual(ack, expectedDig)
+		}
+	}
+	st.Close()
+	if dataOk && st.readCipher.IsZeroized() && st.writeCipherBox[0].IsZeroized() {
+		epIdx
+	} else {
+		-1
+	}
+}
+
+@Test
+fun TestDualCertHotReloadConcurrentLoopbackStress(t: ^testing.Test) {
+	let epochCount: I64 = 4
+	let pki = BuildHotReloadPki(0x61u8, epochCount)
+	let emptyCas: List[List[U8]] = []
+	let cfgLock = sync.RwLock[TlcpServerConfig].New(MakeOwnedServerConfig(pki.epochs[0], false, emptyCas))
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => panic ("hot-reload listen: " + e.ToString())
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => panic ("hot-reload localAddr: " + e.ToString())
+	}
+
+	let workerCount: I64 = 6
+	let itersPerWorker: I64 = 4
+	let totalConns = workerCount * itersPerWorker
+	let srvConnResults = Channel[Bool].New(totalConns + 8)
+	let srvWg = sync.WaitGroup.New()
+
+	let acceptHandle = spawn {
+		for true {
+			match listener.Accept() {
+				.Ok(tcp) => {
+					srvWg.Add(1)
+					_ = spawn {
+						_ = srvConnResults <- RunHotReloadServerConn(tcp, cfgLock, 512)
+						srvWg.Done()
+						true
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		true
+	}
+
+	let rotStop = Channel[Bool].New(1)
+	let rotStats = Channel[I64].New(1)
+	StartDualCertRotator(cfgLock, pki.epochs, false, emptyCas, 2, rotStop, rotStats)
+
+	let cliEpochs = Channel[I64].New(totalConns)
+	let cliWg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workerCount {
+		let wid = w
+		cliWg.Add(1)
+		_ = spawn {
+			var it: I64 = 0
+			for it < itersPerWorker {
+				_ = cliEpochs <- RunHotReloadClientConn(port, pki.caCertDer, SuiteFor(wid + it), epochCount, wid, it)
+				it += 1
+			}
+			cliWg.Done()
+			true
+		}
+		w += 1
+	}
+
+	cliWg.Wait()
+	_ = rotStop <- true
+	let rotReport = <-rotStats ?? 0
+	listener.Close()
+	_ = acceptHandle.Join()
+	srvWg.Wait()
+
+	t.Assert(cfgLock.WithWrite((p: ^TlcpServerConfig) => ZeroizeServerConfigKeys(*p)), "final active keys must zeroize")
+	t.Assert(rotReport >= 2, "rotator must complete multiple rotations with zeroized retired keys")
+
+	var seenMask: I64 = 0
+	var okClients: I64 = 0
+	var ci: I64 = 0
+	for ci < totalConns {
+		let ep = <-cliEpochs ?? -1
+		if ep >= 0 && ep < epochCount {
+			okClients += 1
+			seenMask = seenMask | (1 << ep)
+		}
+		ci += 1
+	}
+	t.Equal(okClients, totalConns)
+	var distinctEpochs: I64 = 0
+	var bit: I64 = 0
+	for bit < epochCount {
+		if ((seenMask >> bit) & 1) != 0 {
+			distinctEpochs += 1
+		}
+		bit += 1
+	}
+	t.Assert(distinctEpochs >= 2, "concurrent clients must observe live dual-cert rotation")
+	t.Equal(CountTrue(srvConnResults, totalConns), totalConns)
+}
+
+fun ExchangeRecordPair(var sender: TlcpRecordCipher, var receiver: TlcpRecordCipher, payload: List[U8]) -> Bool {
+	let rec = match sender.EncryptRecord(CONTENT_APPLICATION_DATA, payload.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let dec = match receiver.DecryptRecord(CONTENT_APPLICATION_DATA, TLCP_VERSION, rec.AsSlice()[5..rec.Len()]) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	gm.ConstantTimeEqual(payload, dec)
+}
+
+fun RunSansIoHotReloadSession(
+	cfgLock: sync.RwLock[TlcpServerConfig],
+	pki: HotReloadPki,
+	suite: TlcpSuite,
+	useMtls: Bool,
+	nowSec: I64,
+	tag: I64,
+) -> Unit ! TlcpError {
+	let srvSnap = SnapshotServerConfig(cfgLock)
+	let cliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [suite]
+		clientSignCertDer: pki.cliSignCertDer
+		clientSignKey: pki.cliSignKey
+		clientEncCertDer: pki.cliEncCertDer
+		clientEncKey: pki.cliEncKey
+	}
+	var cli = try TlcpClientHandshake.NewAt(cliCfg, "tlcp.example.com", nowSec)
+	var srv = try TlcpServerHandshake.NewAt(srvSnap, nowSec)
+	if !ZeroizeServerConfigKeys(srvSnap) {
+		return .Err(TlcpError.New(.Protocol, "snapshot keys not zeroized"))
+	}
+	let ch = try cli.Start()
+	let sf = try srv.Feed(ch.AsSlice())
+	if !AllZeroBytes(srv.signPriv.ToBytes()) {
+		return .Err(TlcpError.New(.Protocol, "signPriv not zeroized"))
+	}
+	let cf = try cli.Feed(sf.AsSlice())
+	let sFin = try srv.Feed(cf.AsSlice())
+	if !AllZeroBytes(srv.encPriv.ToBytes()) || srv.masterSecret.Len() != 0 {
+		return .Err(TlcpError.New(.Protocol, "encPriv/masterSecret not zeroized"))
+	}
+	_ = try cli.Feed(sFin.AsSlice())
+	if cli.masterSecret.Len() != 0 {
+		return .Err(TlcpError.New(.Protocol, "client masterSecret not zeroized"))
+	}
+	var cSess = try cli.TakeEstablished()
+	var sSess = try srv.TakeEstablished()
+	defer {
+		cSess.Zeroize()
+		sSess.Zeroize()
+	}
+	let signCn = CertCn(cSess.peerSignCert)
+	let encCn = CertCn(cSess.peerEncCert)
+	if signCn != encCn || EpochIndexFromCn(signCn, pki.epochs.Len()) < 0 ||
+			cSess.mutualAuth != useMtls || sSess.mutualAuth != useMtls {
+		return .Err(TlcpError.New(.BadCert, "dual-cert epoch or mTLS mismatch"))
+	}
+	var r: I64 = 0
+	for r < 4 {
+		let cMsg = MakeTaggedPayload(tag, r, 256)
+		let sMsg = MakeTaggedPayload(tag + 100, r, 256)
+		if !ExchangeRecordPair(var cSess.writeCipher, var sSess.readCipher, cMsg) ||
+				!ExchangeRecordPair(var sSess.writeCipher, var cSess.readCipher, sMsg) {
+			return .Err(TlcpError.New(.DecryptFailed, "record exchange failed"))
+		}
+		r += 1
+	}
+	cSess.Zeroize()
+	sSess.Zeroize()
+	if !cSess.readCipher.IsZeroized() || !cSess.writeCipher.IsZeroized() ||
+			!sSess.readCipher.IsZeroized() || !sSess.writeCipher.IsZeroized() {
+		return .Err(TlcpError.New(.Protocol, "session ciphers not zeroized"))
+	}
+	.Ok(.())
+}
+
+@Test
+fun TestDualCertHotReloadSansIoMtlsAndSessionSurvival(t: ^testing.Test) {
+	let pki = BuildHotReloadPki(0x73u8, 4)
+	let nowSec: I64 = 1790000000
+	let clientCas: List[List[U8]] = [pki.caCertDer]
+	let cfgLock = sync.RwLock[TlcpServerConfig].New(MakeOwnedServerConfig(pki.epochs[0], true, clientCas))
+
+	let rotStop = Channel[Bool].New(1)
+	let rotStats = Channel[I64].New(1)
+	StartDualCertRotator(cfgLock, pki.epochs, true, clientCas, 1, rotStop, rotStats)
+
+	let workerCount: I64 = 4
+	let iters: I64 = 4
+	let resCh = Channel[Bool].New(workerCount * iters)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < workerCount {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			var it: I64 = 0
+			for it < iters {
+				_ = resCh <- RunSansIoHotReloadSession(cfgLock, pki, SuiteFor(wid + it), true, nowSec, wid * 10 + it).IsOk()
+				it += 1
+			}
+			wg.Done()
+			true
+		}
+		w += 1
+	}
+
+	wg.Wait()
+	_ = rotStop <- true
+	t.Assert(<-rotStats ?? 0 >= 1, "rotator must zeroize all retired mTLS dual-cert keys")
+	t.Assert(cfgLock.WithWrite((p: ^TlcpServerConfig) => ZeroizeServerConfigKeys(*p)), "final mTLS keys must zeroize")
+	t.Equal(CountTrue(resCh, workerCount * iters), workerCount * iters)
+}
+
+@Test
+fun TestDualCertHotReloadRejectsInvalidAndPreservesActive(t: ^testing.Test) {
+	let pki = BuildHotReloadPki(0x89u8, 2)
+	let nowSec: I64 = 1790000000
+	let emptyCas: List[List[U8]] = []
+	let cfgLock = sync.RwLock[TlcpServerConfig].New(MakeOwnedServerConfig(pki.epochs[0], false, emptyCas))
+
+	// 1. Torn dual-cert bundle: epoch 0 sign cert + epoch 1 enc cert with epoch 0 encKey.
+	let tornCfg = TlcpServerConfig{
+		signCertDer: SliceToList(pki.epochs[0].signCertDer.AsSlice())
+		signKey: SliceToList(pki.epochs[0].signKey.AsSlice())
+		encCertDer: SliceToList(pki.epochs[1].encCertDer.AsSlice())
+		encKey: SliceToList(pki.epochs[0].encKey.AsSlice())
+		suites: [.EccSm4GcmSm3]
+	}
+	match TryValidatedRotateServerConfig(cfgLock, tornCfg, nowSec) {
+		.Ok(_) => t.Assert(false, "torn mismatched encCert/encKey rotation must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.BadCert)
+	}
+	let tornCliCfg = TlcpClientConfig{
+		serverName: "tlcp.example.com"
+		rootCas: [pki.caCertDer]
+		suites: [.EccSm4GcmSm3]
+	}
+	match RunSansIoPair(tornCliCfg, tornCfg, "tlcp.example.com", nowSec, 64) {
+		.Ok(_) => t.Assert(false, "handshake with mismatched encKey must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.DecryptFailed)
+	}
+	t.Assert(ZeroizeServerConfigKeys(tornCfg), "rejected torn config keys must zeroize")
+
+	// 2. Swapped KeyUsage certs (encryption cert in signing slot and vice versa).
+	let swappedCfg = TlcpServerConfig{
+		signCertDer: SliceToList(pki.epochs[1].encCertDer.AsSlice())
+		signKey: SliceToList(pki.epochs[1].encKey.AsSlice())
+		encCertDer: SliceToList(pki.epochs[1].signCertDer.AsSlice())
+		encKey: SliceToList(pki.epochs[1].signKey.AsSlice())
+		suites: [.EccSm4GcmSm3]
+	}
+	match TryValidatedRotateServerConfig(cfgLock, swappedCfg, nowSec) {
+		.Ok(_) => t.Assert(false, "swapped KeyUsage dual-cert rotation must fail")
+		.Err(e) => t.Equal(e.kind, TlcpErrorKind.KeyUsageMismatch)
+	}
+	t.Assert(ZeroizeServerConfigKeys(swappedCfg), "rejected swapped config keys must zeroize")
+
+	// 3. Active epoch 0 survives rejected rotations; valid rotation to epoch 1 wipes epoch 0 keys.
+	t.Assert(RunSansIoHotReloadSession(cfgLock, pki, .EccSm4GcmSm3, false, nowSec, 0).IsOk(), "epoch 0 must survive")
+	let nextEp1 = MakeOwnedServerConfig(pki.epochs[1], false, emptyCas)
+	let rotated = match TryValidatedRotateServerConfig(cfgLock, nextEp1, nowSec) {
+		.Ok(w) => w
+		.Err(e) => panic ("valid rotation failed: " + e.ToString())
+	}
+	t.Assert(rotated, "retired epoch 0 keys must be zeroized on valid rotation")
+	t.Assert(RunSansIoHotReloadSession(cfgLock, pki, .EccSm4CbcSm3, false, nowSec, 1).IsOk(), "epoch 1 must pass")
+	t.Assert(cfgLock.WithWrite((p: ^TlcpServerConfig) => ZeroizeServerConfigKeys(*p)), "final active keys must zeroize")
+}
