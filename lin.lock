@@ -5,9 +5,9 @@ version = 1
 name = "asn1"
 git = "https://github.com/lin-community/asn1.git"
 requested = "version:>=0.1.0"
-rev = "c7720f49e62bbf9697404c53df707faabd4cc762"
+rev = "25b61ea4da9af006b38f02b6f6a0ba4bc8d02eec"
 pkg = "lin-community/asn1"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

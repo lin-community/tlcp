@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`>=0.3.0`, `SM2`/`SM3`/`SM4`) and `lin-community/asn1` (`>=0.1.0`, strict DER & X.509 v3).
+Pure-Lin **GM/T 0024-2014 TLCP 1.1 (`0x0101`)** dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (`>=0.3.3`, `SM2`/`SM3`/`SM4`) and `lin-community/asn1` (`>=0.1.0`, strict DER & X.509 v3).
 
 - Requires **Lin `>=0.22.0`** ([`github.com/linlang-dev/lin`](https://github.com/linlang-dev/lin))
 - Pure Lin (zero FFI, pure registry transitive dependencies, `// SAFETY:`-audited internal `unsafe`)
@@ -16,7 +16,7 @@ Add `tlcp` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/tlcp" = "0.1.5"
+"lin-community/tlcp" = "0.1.9"
 ```
 
 ## Quick Start
@@ -106,28 +106,30 @@ let raw = tlcp.Sm2Asn1DerToRawC1C3C2(cipherDer.AsSlice())
 
 ## Performance Baselines
 
-Historical baseline measured with isolated `lin bench 0.20.2` (`aarch64-macos`, `samples=5, warmup=50ms, time=200ms`); current package requires Lin `>=0.22.0`:
+Measured with `lin bench 0.22.0 --opt speed --time 100ms --samples 3` (`aarch64-macos`, `samples=3, warmup=50ms, time=100ms`):
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchTlcpHandshakeLoopback` | 73.3 ms | 8.6% | 77.5 ms | - | 230.5 KB | 3611 |
-| `BenchRecordSm4Gcm16KB` | 21.0 ms | 12.2% | 20.8 ms | 0.7 MB/s | 233.7 KB | 298 |
-| `BenchRecordSm4Cbc16KB` | 15.9 ms | 3.1% | 16.1 ms | 1.0 MB/s | 132.9 KB | 154 |
-| `BenchSm3Prf` | 667.7 us | 1.7% | 664.6 us | 0.2 MB/s | 13.9 KB | 446 |
+| `BenchTlcpHandshakeLoopback` | 9.1 ms | 41.3% | 9.0 ms | - | 34.1 KB | 287 |
+| `BenchRecordSm4Gcm16KB` | 683.7 us | 4.7% | 668.7 us | 22.9 MB/s | 32.1 KB | 4 |
+| `BenchRecordSm4Cbc16KB` | 3.9 ms | 1.9% | 3.9 ms | 4.0 MB/s | 32.2 KB | 4 |
+| `BenchSm3Prf` | 43.0 us | 21.0% | 43.8 us | 2.8 MB/s | 181 B | 2 |
 
 Reproduce locally:
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## Verification
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
+lin test --no-cache --ubsan -v .
 ```
 
 ## Known Limitations
