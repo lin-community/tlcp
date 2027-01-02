@@ -1,0 +1,58 @@
+# tlcp v0.1.9 — GM/T 0024-2014 TLCP 1.1 for Lin Programming Language
+
+> Pure-Lin GM/T 0024-2014 TLCP 1.1 (0x0101) dual-certificate (signing + encryption) transport layer security library built on `lin-community/gm` (>=0.3.3) and `lin-community/asn1` (>=0.1.0).
+> Site: https://lin-community.github.io/tlcp/
+> Repo: https://github.com/lin-community/tlcp
+> License: Apache-2.0
+> Minimum Compiler: Lin >=0.22.0
+
+## Install
+
+```toml
+[dependencies]
+"lin-community/tlcp" = "0.1.9"
+```
+
+## Capabilities
+
+- Protocol Version: GM/T 0024-2014 TLCP 1.1 (`TLCP_VERSION = 0x0101`), strict anti-downgrade (rejects `0x0300`/`0x0301`/`0x0303` and PreMasterSecret version rollback with `.Downgrade`).
+- Cipher Suites:
+  - `TlcpSuite.EccSm4GcmSm3` (`0xE053`) — AEAD SM4-GCM with SM3 PRF
+  - `TlcpSuite.EccSm4CbcSm3` (`0xE013`) — SM4-CBC + HMAC-SM3 with branchless constant-time padding validation and exact SM3 compression-block equalization (Lucky-13 mitigation)
+- Dual-Certificate Enforcement: Mandatory KeyUsage separation (`digitalSignature` on signing cert, `keyEncipherment`/`dataEncipherment` on encryption cert), enforced even if `insecureSkipVerify = true`.
+- Optional Mutual Authentication (mTLS): Dual client certificates (`clientSignCertDer`/`clientSignKey` + `clientEncCertDer`/`clientEncKey`) verified against `clientCas`.
+- GM/T 0009 SM2Cipher Wire Interop: Bidirectional conversion between raw `C1C3C2` and canonical ASN.1 DER `SM2Cipher` (`Sm2RawC1C3C2ToAsn1Der`, `Sm2Asn1DerToRawC1C3C2`, `Sm2Asn1DerToRawC1C3C2WithLimits`).
+- Architecture: Pure Sans-IO core (`TlcpClientHandshake`, `TlcpServerHandshake`, `TlcpRecordCipher`) + target-gated (`BuildTarget.HAS_NET`) `TlcpClient`, `TlcpServer`, `TlcpStream`.
+- Secret Zeroization: Volatile memory wiping (`std.crypto.Zeroize`) on PreMasterSecret, MasterSecret, key-expansion blocks, SM2 private key copies, HMAC-SM3 states, SM4 traffic/round keys, and decrypted buffers.
+- Framing Budgets (`TlcpLimits`): 16 KiB plaintext record, 18 KiB ciphertext record, 128 KiB handshake message, 8-cert chain depth, 64 KiB single certificate DER, 256 KiB queued handshake bytes.
+
+## Key API Exports
+
+- `errors.lin`: `TlcpErrorKind` (`Handshake`, `BadCert`, `KeyUsageMismatch`, `DecryptFailed`, `Protocol`, `Downgrade`, `LimitExceeded`, `Timeout`, `Io`), `TlcpError`
+- `types.lin`: `TLCP_VERSION`, `SUITE_ECC_SM4_GCM_SM3`, `SUITE_ECC_SM4_CBC_SM3`, `TlcpSuite`, `TlcpLimits`, `TlcpClientConfig`, `TlcpServerConfig`
+- `prf.lin`: `Sm3Prf`, `DeriveMasterSecret`, `DeriveKeyMaterial`, `TlcpKeyMaterial`, `ComputeVerifyData`
+- `sm2_wire.lin`: `Sm2RawC1C3C2ToAsn1Der`, `Sm2Asn1DerToRawC1C3C2`, `Sm2Asn1DerToRawC1C3C2WithLimits`, `BuildSm2SpkiDer`, `Sm2KeyFromX509`
+- `cert.lin`: `VerifiedDualCerts`, `ValidateDualCertKeyUsage`, `VerifyHostnameMatch`, `VerifyDualCertChainAt`
+- `record.lin`: `RawRecord`, `EncodePlaintextRecord`, `TryParseRecord`, `TlcpRecordCipher`
+- `handshake.lin`, `handshake_server.lin`: `TlcpSessionState`, `TlcpClientHandshake`, `TlcpServerHandshake`
+- `stream.lin` (`HAS_NET`): `TlcpClient.Connect`, `TlcpClient.Handshake`, `TlcpServer.Accept`, `TlcpStream`
+
+## Measured Performance Baselines
+
+`lin bench 0.22.0 --opt speed --time 100ms --samples 3` (`aarch64-macos`):
+- `BenchTlcpHandshakeLoopback`: 9.1 ms median (mean 9.0 ms, 34.1 KB/op, 287 allocs/op)
+- `BenchRecordSm4Gcm16KB`: 683.7 us median (22.9 MB/s, 32.1 KB/op, 4 allocs/op)
+- `BenchRecordSm4Cbc16KB`: 3.9 ms median (4.0 MB/s, 32.2 KB/op, 4 allocs/op)
+- `BenchSm3Prf`: 43.0 us median (2.8 MB/s, 181 B/op, 2 allocs/op)
+
+## Known Limitations & Compliance Disclaimer
+
+- Session resumption tickets, OCSP Stapling, and `ECDHE_SM4_*` (`0xE051`/`0xE011`) suites are not yet included.
+- Unaudited open-source implementation; NOT certified by OSCCA (Chinese Commercial Cryptography certification / 商密检测). Intended for protocol interop testing, education, research, and prototyping, and must not replace certified cryptographic modules in legally regulated cryptographic assessment (密评) production environments.
+
+## Documentation Pages
+
+- English Home: https://lin-community.github.io/tlcp/
+- Chinese Home: https://lin-community.github.io/tlcp/zh/
+- Comparison (vs OpenSSL / Tongsuo / GmSSL): https://lin-community.github.io/tlcp/vs/openssl-tongsuo-gmssl/
+- Dual-Certificate Guide: https://lin-community.github.io/tlcp/guides/gmt0024-dual-cert/

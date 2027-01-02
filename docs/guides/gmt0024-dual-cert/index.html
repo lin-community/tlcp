@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GM/T 0024-2014 Dual-Certificate &amp; mTLS Guide · tlcp 0.1.9 · Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide to GM/T 0024-2014 TLCP 1.1 dual-certificate KeyUsage separation, GM/T 0009 SM2Cipher ASN.1 DER wire conversion, optional mTLS, and Sans-IO handshake embedding in the Lin Programming Language (Lin Lang).">
+  <link rel="canonical" href="https://lin-community.github.io/tlcp/guides/gmt0024-dual-cert/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/tlcp/guides/gmt0024-dual-cert/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/tlcp/guides/gmt0024-dual-cert/">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="tlcp · Lin Programming Language">
+  <meta property="og:title" content="GM/T 0024-2014 Dual-Certificate &amp; mTLS Guide · tlcp 0.1.9 (Lin Lang)">
+  <meta property="og:description" content="Configure signing + encryption dual certificates, GM/T 0009 SM2Cipher DER interop, mTLS, and Sans-IO handshakes with tlcp 0.1.9.">
+  <meta property="og:url" content="https://lin-community.github.io/tlcp/guides/gmt0024-dual-cert/">
+  <meta property="og:image" content="https://lin-community.github.io/tlcp/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="GM/T 0024-2014 Dual-Certificate Guide · tlcp 0.1.9 · Lin Programming Language">
+  <meta name="twitter:description" content="Dual-certificate KeyUsage separation, GM/T 0009 SM2Cipher DER conversion, and Sans-IO embedding in pure Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/tlcp/assets/og-card.png">
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">tlcp</span>
+        <span class="brand-ver">v0.1.9</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Overview</a>
+        <a href="../../vs/openssl-tongsuo-gmssl/">vs Tongsuo &amp; GmSSL</a>
+        <a href="../../guides/gmt0024-dual-cert/" aria-current="page">Dual-Cert Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../../zh/">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="article-hero">
+      <div class="container">
+        <div class="breadcrumbs"><a href="../../">tlcp</a><span>/</span><span>guides</span><span>/</span><span>gmt0024-dual-cert</span></div>
+        <h1>GM/T 0024-2014 Dual-Certificate &amp; mTLS Guide</h1>
+        <p class="section-sub">How to configure signing and encryption certificates, interoperate with GM/T 0009 <code>SM2Cipher</code> DER wire encoding, and embed <code>tlcp@0.1.9</code> into TCP or Sans-IO servers.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container prose-stack">
+        <article class="card">
+          <span class="card-tag">Step 1 · Dependency</span>
+          <h3>Add <code>lin-community/tlcp</code> to <code>lin.toml</code></h3>
+          <p style="margin-bottom:14px"><code>tlcp@0.1.9</code> requires Lin <code>&gt;=0.22.0</code> and depends strictly on pure-Lin <code>lin-community/gm</code> (<code>&gt;=0.3.3</code>) and <code>lin-community/asn1</code> (<code>&gt;=0.1.0</code>).</p>
+          <div class="code-window">
+            <div class="code-head">
+              <span class="code-dots"><span></span><span></span><span></span></span>
+              <span>lin.toml</span>
+              <button class="code-copy" type="button" data-copy-target="gStep1">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre><code id="gStep1">[dependencies]
+"lin-community/tlcp" = "0.1.9"</code></pre>
+          </div>
+        </article>
+
+        <article class="card">
+          <span class="card-tag teal">Step 2 · Dual-Certificate Order &amp; KeyUsage</span>
+          <h3>Understand Signing vs. Encryption Certificate Separation</h3>
+          <p style="margin-bottom:12px">Unlike single-certificate TLS, GM/T 0024-2014 requires two distinct SM2 X.509 v3 certificates per authenticated endpoint:</p>
+          <ul class="prose-list">
+            <li><strong>Signing Certificate (<code>signCertDer</code>)</strong>: Must declare X.509 KeyUsage <code>digitalSignature</code>. Signs <code>ServerKeyExchange</code> (<code>client_random || server_random || uint24(len) || server_enc_cert_der</code>) using <code>gm.Sm2DefaultUserId()</code>, and signs <code>CertificateVerify</code> on mTLS clients.</li>
+            <li><strong>Encryption Certificate (<code>encCertDer</code>)</strong>: Must declare X.509 KeyUsage <code>keyEncipherment</code> or <code>dataEncipherment</code>. Its SM2 public key encrypts the 48-byte <code>PreMasterSecret</code> in <code>ClientKeyExchange</code>.</li>
+            <li><strong>Zero Bypass</strong>: <code>ValidateDualCertKeyUsage</code> always runs even when <code>insecureSkipVerify = true</code>, returning <code>.KeyUsageMismatch</code> immediately if roles are swapped or missing.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <span class="card-tag">Step 3 · Server with Optional mTLS</span>
+          <h3>Accept Dual-Certificate TLCP Connections on <code>std.net.TcpStream</code></h3>
+          <p style="margin-bottom:14px">Load both DER certificates and 32-byte SM2 private keys into <code>TlcpServerConfig</code>. Prefer <code>.EccSm4GcmSm3</code> first for AEAD security and <code>22.9 MB/s</code> 16 KiB throughput.</p>
+          <div class="code-window">
+            <div class="code-head">
+              <span class="code-dots"><span></span><span></span><span></span></span>
+              <span>tlcp_server.lin</span>
+              <button class="code-copy" type="button" data-copy-target="gStep3">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre><code id="gStep3">import std.net
+import tlcp
+
+let srvCfg = tlcp.TlcpServerConfig{
+	signCertDer: serverSignCertDer
+	signKey: serverSignKey32
+	encCertDer: serverEncCertDer
+	encKey: serverEncKey32
+	suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	requireClientAuth: true
+	clientCas: [clientRootCaDer]
+	limits: tlcp.TlcpLimits.Default()
+}
+
+var stream = try tlcp.TlcpServer.Accept(tcp, srvCfg)
+defer { stream.Close() } // sends close_notify + volatile-wipes keys
+
+let req = try stream.Read(4096)
+try stream.WriteString("OK")</code></pre>
+          </div>
+        </article>
+
+        <article class="card">
+          <span class="card-tag emerald">Step 4 · GM/T 0009 Wire Interop</span>
+          <h3>Convert Between Raw <code>C1C3C2</code> and ASN.1 DER <code>SM2Cipher</code></h3>
+          <p style="margin-bottom:14px">External TLCP stacks encode <code>ClientKeyExchange</code> ciphertexts as canonical GM/T 0009 ASN.1 DER <code>SM2Cipher</code>, while <code>lin-community/gm</code> operates on uncompressed raw <code>C1C3C2</code>. Use <code>sm2_wire.lin</code> helpers directly when interoperating or building test fixtures:</p>
+          <div class="code-window">
+            <div class="code-head">
+              <span class="code-dots"><span></span><span></span><span></span></span>
+              <span>sm2_wire_interop.lin</span>
+              <button class="code-copy" type="button" data-copy-target="gStep4">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre><code id="gStep4">import tlcp
+
+let der = try tlcp.Sm2RawC1C3C2ToAsn1Der(rawC1C3C2.AsSlice())
+let raw = try tlcp.Sm2Asn1DerToRawC1C3C2(der.AsSlice())</code></pre>
+          </div>
+        </article>
+
+        <article class="card">
+          <span class="card-tag amber">Step 5 · Local Verification Gates</span>
+          <h3>Validate Formatting, Race Freedom &amp; UBSan</h3>
+          <p style="margin-bottom:14px">Run the exact Lin <code>0.22.0</code> verification sequence from <code>tlcp/README.md</code>:</p>
+          <div class="code-window">
+            <div class="code-head">
+              <span class="code-dots"><span></span><span></span><span></span></span>
+              <span>verify.sh</span>
+              <button class="code-copy" type="button" data-copy-target="gStep5">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre><code id="gStep5">lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
+lin test --no-cache --race -v .
+lin test --no-cache --ubsan -v .</code></pre>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="28" height="28">
+        <div>
+          <strong>tlcp 0.1.9</strong>
+          <span>Pure-Lin GM/T 0024-2014 TLCP 1.1 &middot; Apache-2.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/openssl-tongsuo-gmssl/">vs Tongsuo &amp; GmSSL</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Language</a>
+        <a href="https://github.com/lin-community/tlcp" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>

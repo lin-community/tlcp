@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>tlcp 0.1.9 · 纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书传输层库 · Lin Programming Language</title>
+  <meta name="description" content="面向 Lin Programming Language（Lin Lang）的纯 Lin GM/T 0024-2014 TLCP 1.1（0x0101）国密双证书传输层安全协议库：零 FFI、支持 ECC_SM4_GCM_SM3（0xE053）与 ECC_SM4_CBC_SM3（0xE013）、可选双向 mTLS、Sans-IO 状态机与 GM/T 0009 SM2Cipher ASN.1 DER 线格式互通。">
+  <link rel="canonical" href="https://lin-community.github.io/tlcp/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/tlcp/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/tlcp/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/tlcp/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tlcp · Lin Programming Language">
+  <meta property="og:title" content="tlcp 0.1.9 · 纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书传输层库（Lin Lang）">
+  <meta property="og:description" content="纯 Lin（零 FFI）GM/T 0024-2014 TLCP 1.1 协议栈：SM4-GCM 22.9 MB/s、恒定时间 Lucky-13 防护 SM4-CBC、可选双向 mTLS 与 Sans-IO 握手状态机。">
+  <meta property="og:url" content="https://lin-community.github.io/tlcp/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/tlcp/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="tlcp 0.1.9 · 纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书传输层库 · Lin Programming Language">
+  <meta name="twitter:description" content="面向 Lin Lang（>=0.22.0）的纯 Lin 国密双证书传输协议栈：零 FFI、Sans-IO 握手、Lucky-13 恒定时间校验、易失性密钥擦除。">
+  <meta name="twitter:image" content="https://lin-community.github.io/tlcp/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "tlcp",
+    "alternateName": "tlcp 国密双证书传输层库 · Lin Programming Language",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.9",
+    "codeRepository": "https://github.com/lin-community/tlcp",
+    "url": "https://lin-community.github.io/tlcp/zh/",
+    "description": "纯 Lin GM/T 0024-2014 TLCP 1.1 国密双证书（签名证+加密证）传输层协议库，支持 ECC_SM4_GCM_SM3 (0xE053)、ECC_SM4_CBC_SM3 (0xE013)、可选双向 mTLS 与 GM/T 0009 SM2Cipher ASN.1 DER 线格式互通。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">tlcp</span>
+        <span class="brand-ver">v0.1.9</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#matrix">协议规范</a>
+        <a href="#inspector">握手配置器</a>
+        <a href="#architecture">Sans-IO 与安全</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/openssl-tongsuo-gmssl/">对比 Tongsuo / GmSSL</a>
+        <a href="../guides/gmt0024-dual-cert/">双证书实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/tlcp" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+      </div>
+      <div class="container hero-inner">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-brand"><span class="pulse-dot" aria-hidden="true"></span>v0.1.9 &middot; 纯 Lin &middot; 零 FFI</span>
+            <span class="pill">GM/T 0024-2014 &middot; 0x0101</span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">纯 Lin 实现的 GM/T 0024-2014 TLCP 1.1 国密双证书传输层。</h1>
+          <p class="hero-lead">
+            基于 <code>lin-community/gm</code>（SM2/SM3/SM4）与 <code>lin-community/asn1</code>（严格 DER 与 X.509 v3），为 Lin Programming Language 提供零 FFI 依赖的国密双证书协议栈：强制签名证/加密证 KeyUsage 分离、Lucky-13 恒定时间 SM4-CBC 校验、GM/T 0009 <code>SM2Cipher</code> DER 线格式互通与易失性密钥擦除。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">交互式握手配置器</a>
+            <a class="btn secondary" href="../guides/gmt0024-dual-cert/">双证书实战指南</a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/tlcp" aria-label="复制安装命令">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/tlcp</code>
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-pill">
+              <strong class="kpi-num">22.9 MB/s</strong>
+              <span class="kpi-label">SM4-GCM 16 KiB（683.7 us，4 allocs）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num teal">9.1 ms</strong>
+              <span class="kpi-label">本地回环完整双证握手</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num emerald">0 FFI</strong>
+              <span class="kpi-label">纯 Lin + 全量 SAFETY 审计</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num">0x0101</strong>
+              <span class="kpi-label">严格防降级 + 可选 mTLS</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-window">
+          <div class="code-head">
+            <span class="code-dots"><span></span><span></span><span></span></span>
+            <span>server_mtls.lin</span>
+            <button class="code-copy" type="button" data-copy-target="heroCodeZh">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span>复制</span>
+            </button>
+          </div>
+          <pre><code id="heroCodeZh">import std.net
+import tlcp
+
+let srvCfg = tlcp.TlcpServerConfig{
+	signCertDer: serverSignCertDer
+	signKey: serverSignKey32
+	encCertDer: serverEncCertDer
+	encKey: serverEncKey32
+	suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+	requireClientAuth: true
+	clientCas: [clientRootCaDer]
+}
+
+// 传入已接受的 `tcp: net.TcpStream`：
+var stream = match tlcp.TlcpServer.Accept(tcp, srvCfg) {
+	.Ok(s) => s
+	.Err(e) => panic(e.ToString())
+}
+let req = stream.Read(4096)
+stream.Close()</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="matrix" class="section alternate" aria-labelledby="matrixTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">国密标准矩阵</span>
+            <h2 id="matrixTitle">GM/T 0024-2014 与 GM/T 0009 线格式规范</h2>
+            <p class="section-sub">每一项套件标识、握手校验规则与分配前硬预算均直接对应 <code>tlcp@0.1.9</code> 源码实现。</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>规范 / 能力</th>
+                <th>线协议标识 / 数值</th>
+                <th>对应模块与导出</th>
+                <th>强制安全约束</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>协议版本</strong></td>
+                <td><code>0x0101</code>（TLCP 1.1）</td>
+                <td><code>types.lin</code>、<code>handshake_msg.lin</code></td>
+                <td>拒绝非 <code>0x0101</code> 版本（如 <code>0x0300</code>/<code>0x0301</code>/<code>0x0303</code> 及 <code>PreMasterSecret</code> 版本回滚），返回 <code>.Downgrade</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>AEAD 密码套件</strong></td>
+                <td><code>0xE053</code>（<code>ECC_SM4_GCM_SM3</code>）</td>
+                <td><code>TlcpSuite.EccSm4GcmSm3</code></td>
+                <td>SM4-128-GCM 认证加密 + SM3 PRF；16 KiB 记录实测中位 <code>683.7 us</code>（<code>22.9 MB/s</code>，4 allocs/op）。</td>
+              </tr>
+              <tr>
+                <td><strong>CBC + HMAC 套件</strong></td>
+                <td><code>0xE013</code>（<code>ECC_SM4_CBC_SM3</code>）</td>
+                <td><code>TlcpSuite.EccSm4CbcSm3</code></td>
+                <td>无分支填充校验、恒定时间 MAC 提取、精确 SM3 压缩块数均衡（Lucky-13 防护），失败统一返回 <code>.DecryptFailed</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>双证书角色分离</strong></td>
+                <td>签名证 + 加密证</td>
+                <td><code>cert.lin</code>（<code>ValidateDualCertKeyUsage</code>）</td>
+                <td>即使 <code>insecureSkipVerify = true</code> 仍强制校验：签名证必含 <code>digitalSignature</code>，加密证必含 <code>keyEncipherment</code>/<code>dataEncipherment</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>GM/T 0009 线格式</strong></td>
+                <td><code>SM2Cipher</code> ASN.1 DER</td>
+                <td><code>sm2_wire.lin</code>（<code>Sm2RawC1C3C2ToAsn1Der</code>）</td>
+                <td>在 <code>gm</code> 原始 <code>C1C3C2</code> 与标准 ASN.1 DER <code>SM2Cipher</code> 之间严格双向转换。</td>
+              </tr>
+              <tr>
+                <td><strong>双向认证（mTLS）</strong></td>
+                <td>4 证书（双端双证）</td>
+                <td><code>TlcpServerConfig.requireClientAuth</code></td>
+                <td>服务端请求并校验客户端签名证/加密证双证书链以及 SM2 <code>CertificateVerify</code> 握手摘要签名。</td>
+              </tr>
+              <tr>
+                <td><strong>分配前硬预算</strong></td>
+                <td><code>16 KiB</code> / <code>128 KiB</code> / <code>256 KiB</code></td>
+                <td><code>TlcpLimits.Default()</code></td>
+                <td>限制明文记录（<code>16 KiB</code>）、密文记录（<code>18 KiB</code>）、握手消息（<code>128 KiB</code>）、链长（<code>8</code>）、单证 DER（<code>64 KiB</code>）与排队字节（<code>256 KiB</code>）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="inspector" class="section" aria-labelledby="inspectorTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">交互式协议证明块</span>
+            <h2 id="inspectorTitle">TLCP 1.1 双证书握手与配置生成器</h2>
+            <p class="section-sub">自由切换密码套件、双向认证、Sans-IO 集成方式与 <code>TlcpLimits</code> 预算，实时查看每一轮握手报文与可直接运行的 Lin <code>tlcp@0.1.9</code> 代码。</p>
+          </div>
+        </div>
+
+        <div class="inspector" id="tlcpInspector">
+          <div class="inspector-controls">
+            <div class="control-group">
+              <span class="control-label">1. 密码套件（GM/T 0024-2014）</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="suite" data-val="gcm" aria-pressed="true">
+                  ECC_SM4_GCM_SM3
+                  <small>0xE053 · AEAD · 22.9 MB/s</small>
+                </button>
+                <button class="seg-btn" type="button" data-group="suite" data-val="cbc" aria-pressed="false">
+                  ECC_SM4_CBC_SM3
+                  <small>0xE013 · 恒定时间 CBC</small>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="control-label">2. 认证模式</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="auth" data-val="server" aria-pressed="true">
+                  服务端双证认证
+                  <small>2 张证书（签名 + 加密）</small>
+                </button>
+                <button class="seg-btn" type="button" data-group="auth" data-val="mtls" aria-pressed="false">
+                  双向 mTLS 认证
+                  <small>4 张证书 + CertificateVerify</small>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="control-label">3. 集成层次</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="mode" data-val="stream" aria-pressed="true">
+                  TlcpStream（HAS_NET）
+                  <small>封装 std.net.TcpStream</small>
+                </button>
+                <button class="seg-btn" type="button" data-group="mode" data-val="sansio" aria-pressed="false">
+                  Sans-IO 状态机
+                  <small>TlcpClientHandshake.Feed</small>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="control-label">4. 帧预算策略（TlcpLimits）</span>
+              <div class="seg-row">
+                <button class="seg-btn" type="button" data-group="limits" data-val="default" aria-pressed="true">
+                  标准严格默认
+                  <small>128 KiB 握手 · 8 链长 · 256 KiB 缓冲</small>
+                </button>
+                <button class="seg-btn" type="button" data-group="limits" data-val="tight" aria-pressed="false">
+                  紧缩边缘网关
+                  <small>64 KiB 握手 · 4 链长 · 128 KiB 缓冲</small>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="flight-card">
+              <span class="card-tag">TLCP 1.1（0x0101）握手轮次分解</span>
+              <ul class="flight-list" id="flightList"></ul>
+              <div class="flight-meta" id="flightMeta"></div>
+            </div>
+
+            <div class="code-window">
+              <div class="code-head">
+                <span class="code-dots"><span></span><span></span><span></span></span>
+                <span id="inspectorFile">tlcp_client.lin</span>
+                <button class="code-copy" type="button" data-copy-target="inspectorCode">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>复制</span>
+                </button>
+              </div>
+              <pre><code id="inspectorCode"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section alternate" aria-labelledby="archTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">架构与安全红线</span>
+            <h2 id="archTitle">Sans-IO 状态机 + 零侧信道记录层</h2>
+            <p class="section-sub">核心握手与记录加解密不绑定任何系统 Socket，通过 <code>@file:When(BuildTarget.HAS_NET)</code> 提供 <code>TlcpClient</code> / <code>TlcpServer</code> / <code>TlcpStream</code>。</p>
+          </div>
+        </div>
+
+        <div class="grid-4">
+          <article class="card">
+            <span class="card-tag">双证分离</span>
+            <h3>KeyUsage 强校验</h3>
+            <p>无论是否跳过 CA 链校验，签名证缺失 <code>digitalSignature</code> 或加密证缺失 <code>keyEncipherment</code>/<code>dataEncipherment</code> 均返回 <code>.KeyUsageMismatch</code>。</p>
+          </article>
+          <article class="card">
+            <span class="card-tag teal">Lucky-13 防护</span>
+            <h3>恒定时间 SM4-CBC</h3>
+            <p>采用无分支填充检查、恒定时间 MAC 提取与精确 SM3 压缩块数均衡，错误统一归并为 <code>.DecryptFailed</code>。</p>
+          </article>
+          <article class="card">
+            <span class="card-tag emerald">内存清零</span>
+            <h3>易失性密钥擦除</h3>
+            <p>预主密钥、主密钥、SM2 私钥副本、HMAC-SM3 状态、SM4 轮密钥与解密缓冲均通过 <code>std.crypto.Zeroize</code> 显式擦除。</p>
+          </article>
+          <article class="card">
+            <span class="card-tag amber">防降级保护</span>
+            <h3>全链路帧预算</h3>
+            <p>非 <code>0x0101</code> 版本一律拒收并返回 <code>.Downgrade</code>；所有解析在分配前受 <code>TlcpLimits</code> 严格约束。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">实测性能基线</span>
+            <h2 id="benchTitle">Lin 0.22.0 <code>--opt speed</code> 基准数据</h2>
+            <p class="section-sub">使用 <code>lin bench 0.22.0 --opt speed --time 100ms --samples 3</code> 于 <code>aarch64-macos</code> 实测，与仓库 <code>README.zh-CN.md</code> 完全一致。</p>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-bottom:24px">
+          <table>
+            <thead>
+              <tr>
+                <th>基准测试</th>
+                <th class="num">Median</th>
+                <th class="num">+/-</th>
+                <th class="num">Mean</th>
+                <th class="num">吞吐量</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchTlcpHandshakeLoopback</code></td>
+                <td class="num">9.1 ms</td>
+                <td class="num">41.3%</td>
+                <td class="num">9.0 ms</td>
+                <td class="num">-</td>
+                <td class="num">34.1 KB</td>
+                <td class="num">287</td>
+              </tr>
+              <tr>
+                <td><code>BenchRecordSm4Gcm16KB</code></td>
+                <td class="num">683.7 us</td>
+                <td class="num">4.7%</td>
+                <td class="num">668.7 us</td>
+                <td class="num">22.9 MB/s</td>
+                <td class="num">32.1 KB</td>
+                <td class="num">4</td>
+              </tr>
+              <tr>
+                <td><code>BenchRecordSm4Cbc16KB</code></td>
+                <td class="num">3.9 ms</td>
+                <td class="num">1.9%</td>
+                <td class="num">3.9 ms</td>
+                <td class="num">4.0 MB/s</td>
+                <td class="num">32.2 KB</td>
+                <td class="num">4</td>
+              </tr>
+              <tr>
+                <td><code>BenchSm3Prf</code></td>
+                <td class="num">43.0 us</td>
+                <td class="num">21.0%</td>
+                <td class="num">43.8 us</td>
+                <td class="num">2.8 MB/s</td>
+                <td class="num">181 B</td>
+                <td class="num">2</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <h3>已知限制与安全合规免责声明</h3>
+          <p>
+            当前 <code>v0.1.9</code> 暂不含会话复用 tickets、OCSP Stapling 及 <code>ECDHE_SM4_*</code>（<code>0xE051</code>/<code>0xE011</code>）套件；通信对端须支持 GM/T 0024-2014 国密双证书 <code>ECC_SM4_*</code> 套件。
+            本包为未经第三方安全审计的开源实现，<strong>未获国家密码管理局商用密码认证（OSCCA / 商密检测）</strong>；仅适用于协议互通、教学研究与原型验证，严禁直接替代持证密码模块用于法定密评生产场景。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alternate" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">深度文档</span>
+            <h2 id="resTitle">对比评测与双证书实战</h2>
+          </div>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-tag">架构对比</span>
+            <h3>对比 Tongsuo、GmSSL 与 OpenSSL</h3>
+            <p>客观对比纯 Lin 零 FFI 内存安全、Sans-IO 嵌入能力、C 生态性能优势与商密认证合规边界。</p>
+            <p style="margin-top:14px"><a class="text-link" href="../vs/openssl-tongsuo-gmssl/">查看对比 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a></p>
+          </article>
+          <article class="card">
+            <span class="card-tag teal">实战指南</span>
+            <h3>GM/T 0024 双证书与 mTLS 实战</h3>
+            <p>完整梳理双证 KeyUsage 分离、GM/T 0009 <code>SM2Cipher</code> DER 互转、mTLS 与 Sans-IO 状态机接入。</p>
+            <p style="margin-top:14px"><a class="text-link" href="../guides/gmt0024-dual-cert/">阅读指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a></p>
+          </article>
+          <article class="card">
+            <span class="card-tag emerald">AI 索引</span>
+            <h3>llms.txt 协议摘要</h3>
+            <p>供编码助手直接读取的纯文本 <code>tlcp@0.1.9</code> 公开 API、线协议标识与实测基线汇总。</p>
+            <p style="margin-top:14px"><a class="text-link" href="../llms.txt">打开 llms.txt <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a></p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="../assets/logo.svg" alt="" width="28" height="28">
+        <div>
+          <strong>tlcp 0.1.9</strong>
+          <span>纯 Lin GM/T 0024-2014 TLCP 1.1 &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚导航">
+        <a href="../">English</a>
+        <a href="../vs/openssl-tongsuo-gmssl/">对比 Tongsuo / GmSSL</a>
+        <a href="../guides/gmt0024-dual-cert/">双证书指南</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/tls/" target="_blank" rel="noopener noreferrer">TLS</a>
+        <a href="https://lin-community.github.io/grpc/" target="_blank" rel="noopener noreferrer">gRPC</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Language</a>
+        <a href="https://github.com/lin-community/tlcp" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../index.js"></script>
+</body>
+</html>
